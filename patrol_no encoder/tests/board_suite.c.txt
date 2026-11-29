@@ -16,9 +16,13 @@ void interrupt_global_enable(uint32 state) { irq=state; }
 uint32 system_getval_ms(void) { return now; }
 int main(void)
 {
+    int i;
     car_control c;
     car_image_info_struct v;
     memset(&v,0,sizeof(v)); v.valid=1; v.confidence=100; v.far_rows=10;
+    for(i=0;i<CAR_IMG_SCAN_ROWS;i++) {
+        v.row_flag[i]=CAR_ROW_FLAG_REAL; v.center[i]=CAR_IMG_CENTER;
+    }
     car_board_init(); assert(car_board_imu_init());
     assert(!duty[0] && !duty[1]);
     for(now=20;now<=60;now+=20) car_board_vision(&v,now);
@@ -37,7 +41,12 @@ int main(void)
     now=2140; assert(car_board_start());
     now=2160; car_board_vision(&v,now); car_board_tick(); assert(duty[0]>0);
     now=2311; car_board_tick(); car_board_status(&c);
+#if CAR_FRAME_TIMEOUT_STOP
     assert(c.state==CAR_FAULT_IMAGE && !duty[0] && !duty[1]);
+#else
+    /* 2026-11-27 起帧超时不停车：还在 RUNNING，占空比保持上一拍。 */
+    assert(c.state==CAR_RUNNING && duty[0]>0 && duty[1]>0);
+#endif
 #else
     assert(!initializations && !car_board_start());
     car_board_tick(); car_board_status(&c); assert(c.state==CAR_STOPPED);

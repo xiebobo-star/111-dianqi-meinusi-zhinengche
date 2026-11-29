@@ -1,0 +1,198 @@
+/* 火烧法骨架（Zhang-Suen 细化）：合成仿赛道图 -> 二值 -> 去噪 -> 跨缝 -> 烧 -> 每行中线。
+ * 与 Python 版（test-data/thinning_lab/burn_thin.py）的逐像素交叉验证见 xcheck_c_vs_py.py：
+ * 这个测试会打印 px / sum / 三条采样行，Python 侧算完直接对这几个数。 */
+#include "car_skeleton.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define assert(condition) do { if(!(condition)) { fprintf(stderr, "skeleton failure line %d: %s\n", __LINE__, #condition); exit(1); } } while(0)
+
+static uint8 img[MT9V03X_H][MT9V03X_W];
+
+/* car_image.c 要这个符号（它自己扫的是相机缓冲）；本测试直接喂 img，这里只提供定义。 */
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+/* 仿赛道：暗底 0 + 白色梯形路 200。
+ * half(y) = top_half + (bot_half - top_half) * y / (H-1)，y = 0 最远、y = H-1 贴车头。
+ * 这条公式必须和 Python 侧完全一致，否则交叉验证没有意义。 */
+static void make_road(int center, int top_half, int bot_half)
+{
+    int y, x, half;
+
+    memset(img, 0, sizeof(img));
+    for(y = 0; y < MT9V03X_H; y ++)
+    {
+        half = top_half + (bot_half - top_half) * y / (MT9V03X_H - 1);
+        for(x = center - half; x <= center + half; x ++)
+        {
+            if((x >= 0) && (x < MT9V03X_W))
+            {
+                img[y][x] = 200;
+            }
+        }
+    }
+}
+
+static void test_straight(void)
+{
+    int y, x, road_px = 0;
+    uint32 sum = 0;
+
+    make_road(CAR_IMG_CENTER, 34, 52);
+    assert(car_skeleton_process(img[0], 100) == 1);
+
+    assert(car_skel.ok == 1);
+    assert(car_skel.rounds >= 1);        /* 火烧法=烧了几轮；距离变换=2 遍扫描 */
+    assert(car_skel.px > 0);
+
+    /* 骨架必须比路面细得多：一条中线大约 100~200 像素，路面有 1 万像素 */
+    for(y = 0; y < MT9V03X_H; y ++)
+    {
+        for(x = 0; x < MT9V03X_W; x ++)
+        {
+            if(img[y][x]) { road_px ++; }
+        }
+    }
+    assert(car_skel.px * 5 < (uint16)road_px);
+
+    /* 先把数据打出来，断言失败时也能看到到底差多少 */
+    {
+        const uint8 *mask = car_skeleton_mask();
+        uint16 ry, rx;
+        for(ry = 0; ry < CAR_SKEL_ROWS; ry ++)
+        {
+            for(rx = 0; rx < CAR_IMG_W; rx ++)
+            {
+                if(CAR_SKEL_AT(mask, ry, rx))
+                {
+                    sum += (uint32)(CAR_SKEL_ROW_TOP + ry) * MT9V03X_W + (uint32)rx;
+                }
+            }
+        }
+    }
+    printf("straight px=%u rounds=%u sum=%lu near=%u mid=%u far=%u err=%d\n",
+           (unsigned)car_skel.px, (unsigned)car_skel.rounds, (unsigned long)sum,
+           (unsigned)car_skel.near_center, (unsigned)car_skel.mid_center,
+           (unsigned)car_skel.far_center, (int)car_skel.err_norm);
+
+    /* 居中的直道：三行骨架中线都应该贴着图像中心（留着几个像素的台阶误差） */
+    assert(car_skel.near_center != CAR_SKEL_NONE);
+    assert(car_skel.mid_center  != CAR_SKEL_NONE);
+    assert(car_skel.far_center  != CAR_SKEL_NONE);
+    assert(car_skel.near_center + 8 > CAR_IMG_CENTER && car_skel.near_center < CAR_IMG_CENTER + 8);
+    assert(car_skel.mid_center  + 8 > CAR_IMG_CENTER && car_skel.mid_center  < CAR_IMG_CENTER + 8);
+    assert(car_skel.far_center  + 8 > CAR_IMG_CENTER && car_skel.far_center  < CAR_IMG_CENTER + 8);
+    assert(car_skel.err_norm > -80 && car_skel.err_norm < 80);
+}
+
+static void test_shift(void)
+{
+    /* 路整体右移 24 像素：骨架中线也该右移，err_norm 为正（和 car_image 的符号约定一致） */
+    make_road(CAR_IMG_CENTER + 24, 34, 52);
+    assert(car_skeleton_process(img[0], 100) == 1);
+    assert(car_skel.err_norm > 150);
+
+    /* 左移 */
+    make_road(CAR_IMG_CENTER - 24, 34, 52);
+    assert(car_skeleton_process(img[0], 100) == 1);
+    assert(car_skel.err_norm < -150);
+
+    printf("shift check ok\n");
+}
+
+static void test_blank(void)
+{
+    memset(img, 0, sizeof(img));
+    assert(car_skeleton_process(img[0], 100) == 0);
+    assert(car_skel.px == 0);
+    assert(car_skel.near_center == CAR_SKEL_NONE);
+    printf("blank check ok\n");
+}
+
+static void test_noise(void)
+{
+    int i;
+    /* 只有零散反光点，没有路面：去孤立点后应该什么都烧不出来 */
+    memset(img, 0, sizeof(img));
+    for(i = 0; i < 40; i ++)
+    {
+        img[(i * 7) % MT9V03X_H][(i * 13) % MT9V03X_W] = 240;
+    }
+    car_skeleton_process(img[0], 100);
+#if CAR_SKEL_DENOISE
+    assert(car_skel.px == 0);
+#endif
+    printf("noise check ok (px=%u)\n", (unsigned)car_skel.px);
+}
+
+static void test_ipc(void)
+{
+    /* 跨核握手：CPU0 投递 -> CPU1(这里手动调用 worker 模拟) -> CPU0 靠 runs 判断新结果 */
+    car_skeleton_init();
+    make_road(CAR_IMG_CENTER, 34, 52);
+
+    assert(car_skeleton_request(img[0], 100) == 1);        /* 投递成功 */
+    assert(car_skel_ipc.req == 1 && car_skel_ipc.busy == 0);
+    assert(car_skeleton_request(img[0], 100) == 0);        /* CPU1 还没取走：重复投递必须被拒 */
+
+    car_skeleton_worker();                                 /* 模拟 CPU1 烧一帧 */
+    assert(car_skel_ipc.req == 0 && car_skel_ipc.busy == 0);
+    assert(car_skel_ipc.runs == 1);
+    assert(car_skel.ok == 1 && car_skel.px > 0);
+
+    assert(car_skeleton_request(img[0], 100) == 1);        /* 空闲后可以继续投 */
+    car_skeleton_worker();
+    assert(car_skel_ipc.runs == 2);
+
+    /* 投递时会把快照拷走：之后改原图不应该影响已经排队的这一帧 */
+    assert(car_skeleton_request(img[0], 100) == 1);
+    memset(img, 0, sizeof(img));                           /* CPU0 覆盖自己的缓冲区（真实情况就是这样） */
+    car_skeleton_worker();
+    assert(car_skel_ipc.runs == 3);
+    assert(car_skel.ok == 1 && car_skel.px > 0);           /* 结果来自拷走的那份快照，不是空图 */
+
+    /* 发布副本：CPU1 烧完必须把完整结果拷进 car_skel_view，CPU0 只读那一份 */
+    assert(car_skel_view.ok == car_skel.ok);
+    assert(car_skel_view.px == car_skel.px);
+    assert(car_skel_view.err_norm == car_skel.err_norm);
+
+    /* 换个画面（更窄、整体右移）再烧一次：view 必须跟着变，否则屏上就会"卡住不动" */
+    {
+        uint16 old_px   = car_skel_view.px;
+        uint8  old_near = car_skel_view.near_center;
+
+        make_road(CAR_IMG_CENTER + 22, 18, 26);
+        assert(car_skeleton_request(img[0], 100) == 1);
+        car_skeleton_worker();
+        assert(car_skel_ipc.runs == 4);
+        assert(car_skel_view.px != old_px || car_skel_view.near_center != old_near);
+        assert(car_skel_view.near_center > CAR_IMG_CENTER);            /* 路偏右 -> 骨架中线也在右边 */
+    }
+
+    printf("ipc check ok (px=%u runs=%u)\n", (unsigned)car_skel_view.px, (unsigned)car_skel_ipc.runs);
+}
+
+static void test_init(void)
+{
+    uint16 i;
+    car_skeleton_init();
+    for(i = 0; i < CAR_SKEL_ROWS; i ++)
+    {
+        assert(car_skel.row_center[i] == CAR_SKEL_NONE);
+    }
+    assert(car_skel.ok == 0 && car_skel.px == 0);
+    printf("init check ok\n");
+}
+
+int main(void)
+{
+    test_init();
+    test_ipc();
+    test_straight();
+    test_shift();
+    test_blank();
+    test_noise();
+    puts("skeleton: fire-thinned centreline, shift sign, blank, noise and cross-core handover PASS");
+    return 0;
+}

@@ -133,6 +133,29 @@ void mpu6050_get_gyro (void)
 }
 
 //-------------------------------------------------------------------------------------------------------------------
+// 函数简介     一次读完全部数据（加速度 + 陀螺仪）
+// 参数说明     void
+// 返回参数     void
+// 使用示例     mpu6050_get_all();                               // 之后直接看 mpu6050_acc_x / mpu6050_gyro_x 等变量
+// 备注信息     0x3B 开始连续读 14 字节：加速度 6 + 温度 2 + 陀螺 6
+//              比 get_acc() + get_gyro() 两次分开读省掉一次起始 + 器件地址，软件 IIC 下能省将近一半时间
+//              而且两轴数据来自同一次采样，不会出现「加速度是上一帧、陀螺是这一帧」的错位
+//-------------------------------------------------------------------------------------------------------------------
+void mpu6050_get_all (void)
+{
+    uint8 dat[14];
+
+    mpu6050_read_registers(MPU6050_ACCEL_XOUT_H, dat, 14);
+    mpu6050_acc_x  = (int16)(((uint16)dat[0]  << 8 | dat[1]));
+    mpu6050_acc_y  = (int16)(((uint16)dat[2]  << 8 | dat[3]));
+    mpu6050_acc_z  = (int16)(((uint16)dat[4]  << 8 | dat[5]));
+    // dat[6] dat[7] 是温度，本项目用不到，跳过
+    mpu6050_gyro_x = (int16)(((uint16)dat[8]  << 8 | dat[9]));
+    mpu6050_gyro_y = (int16)(((uint16)dat[10] << 8 | dat[11]));
+    mpu6050_gyro_z = (int16)(((uint16)dat[12] << 8 | dat[13]));
+}
+
+//-------------------------------------------------------------------------------------------------------------------
 // 函数简介     将 MPU6050 加速度计数据转换为实际物理数据
 // 参数说明     gyro_value              // 任意轴的加速度计数据
 // 返回参数     void
@@ -181,6 +204,22 @@ float mpu6050_gyro_transition (int16 gyro_value)
 // 使用示例     mpu6050_init();
 // 备注信息
 //-------------------------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     在指定 7 位地址上读 WHO_AM_I（诊断用：这个地址上到底有没有 MPU6050）
+// 参数说明     addr_7bit   0x68（AD0 接地）/ 0x69（AD0 接高或悬空）
+// 返回参数     读到的字节；0xFF = 没有人应答（总线/供电/接线问题）
+// 备注信息     读完把地址恢复成 MPU6050_DEV_ADDR，不影响后面的正常通信
+//-------------------------------------------------------------------------------------------------------------------
+uint8 mpu6050_who_am_i_at (uint8 addr_7bit)
+{
+    uint8 id;
+    soft_iic_init(&mpu6050_iic_struct, addr_7bit, MPU6050_SOFT_IIC_DELAY, MPU6050_SCL_PIN, MPU6050_SDA_PIN);
+    id = (uint8)mpu6050_read_register(MPU6050_WHO_AM_I);
+    /* 探完把地址恢复成默认，别把后面的通信带跑 */
+    soft_iic_init(&mpu6050_iic_struct, MPU6050_DEV_ADDR, MPU6050_SOFT_IIC_DELAY, MPU6050_SCL_PIN, MPU6050_SDA_PIN);
+    return id;
+}
+
 uint8 mpu6050_init (void)
 {
     uint8 return_state = 0;
@@ -202,9 +241,20 @@ uint8 mpu6050_init (void)
             return_state = 1;
             break;
         }
-        mpu6050_write_register(MPU6050_PWR_MGMT_1, 0x00);                       // 解除休眠状态
-        mpu6050_write_register(MPU6050_SMPLRT_DIV, 0x07);                       // 125HZ采样率
-        mpu6050_write_register(MPU6050_CONFIG, 0x04);
+        // WHO_AM_I：确认 0x68 上挂的确实是 MPU6050
+        //   读不到 / 读到别的值 -> AD0 没接地（地址不是 0x68），或者这条总线上还有别的 0x68 设备（比如 DS3231 时钟）
+        if(MPU6050_CHIP_ID != mpu6050_read_register(MPU6050_WHO_AM_I))
+        {
+            zf_log(0, "MPU6050 not found at 0x68, check AD0 / wiring.");
+            return_state = 2;
+            break;
+        }
+        // 先软复位一次：不管上一轮把它留在什么状态，都从干净状态开始配置
+        mpu6050_write_register(MPU6050_PWR_MGMT_1, 0x80);                       // bit7 = DEVICE_RESET
+        system_delay_ms(100);
+        mpu6050_write_register(MPU6050_PWR_MGMT_1, 0x01);                       // 解除休眠 + 时钟源选 X 轴陀螺 PLL（比内部 RC 稳，零漂小）
+        mpu6050_write_register(MPU6050_SMPLRT_DIV, MPU6050_SMPLRT_DIV_VAL);     // 1kHz 采样率（原来是 125Hz，10ms 解算会慢半拍）
+        mpu6050_write_register(MPU6050_CONFIG, MPU6050_DLPF_CFG_VAL);           // DLPF：陀螺 98Hz 带宽，延迟 2.8ms
 
         mpu6050_write_register(MPU6050_GYRO_CONFIG, MPU6050_GYR_SAMPLE);        // 2000
         // GYRO_CONFIG寄存器

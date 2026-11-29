@@ -45,6 +45,13 @@
  *
  */
 
+/*********************************************************************************************************************
+* TC264 智能车 —— 芯片工程保留的 CPU0 信息结构  cpu0_main.h
+*
+* 这是 Infineon 模板留下的时钟信息类型，不是巡线识别或电机控制参数表。
+* AppInfo 保存各时钟频率，App_Cpu0 将其封装；这里只声明 g_AppCpu0，不分配实体。
+* 本文件没有函数实现，当前巡线主程序不依赖这里的结构进行控制。
+********************************************************************************************************************/
 #ifndef CPU0_MAIN_H
 #define CPU0_MAIN_H
 
@@ -64,22 +71,23 @@
 
 typedef struct
 {
-    float32 sysFreq;                /**< \brief Actual SPB frequency */
-    float32 cpuFreq;                /**< \brief Actual CPU frequency */
-    float32 pllFreq;                /**< \brief Actual PLL frequency */
-    float32 stmFreq;                /**< \brief Actual STM frequency */
+    float32 sysFreq;                /**< SPB 外设总线时钟频率，Hz。 */
+    float32 cpuFreq;                /**< CPU 内核时钟频率，Hz。 */
+    float32 pllFreq;                /**< PLL 锁相环时钟频率，Hz。 */
+    float32 stmFreq;                /**< STM 系统计时器频率，Hz。 */
 } AppInfo;
 
-/** \brief Application information */
+/** 模板应用信息结构：目前只包一份时钟频率信息。 */
 typedef struct
 {
-    AppInfo info;                               /**< \brief Info object */
+    AppInfo info;                               /**< 各系统时钟的信息集合。 */
 } App_Cpu0;
 
 /******************************************************************************/
 /*------------------------------Global variables------------------------------*/
 /******************************************************************************/
 
+// 外部声明，不是定义；若以后使用，须确认对应源文件中存在实体。
 IFX_EXTERN App_Cpu0 g_AppCpu0;
 
 #endif

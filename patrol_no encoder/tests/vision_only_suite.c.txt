@@ -11,6 +11,15 @@
 uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
 static car_control c;
 static car_image_info_struct v;
+static void set_error(int16 error)
+{
+    int i;
+    v.err_norm=error;
+    for(i=0;i<CAR_IMG_SCAN_ROWS;i++) {
+        v.row_flag[i]=CAR_ROW_FLAG_REAL;
+        v.center[i]=(uint8)(CAR_IMG_CENTER+error*CAR_IMG_CENTER/1000);
+    }
+}
 static void frame(uint32 t)
 {
     car_control_vision(&c,&v,t); /* Deliberately never supplies IMU samples. */
@@ -19,7 +28,7 @@ static void start(void)
 {
     car_control_init(&c);
     memset(&v,0,sizeof(v));
-    v.valid=1; v.confidence=100; v.near_rows=v.mid_rows=v.far_rows=10;
+    v.valid=1; v.confidence=100; v.near_rows=v.mid_rows=v.far_rows=10; set_error(0);
     assert(!car_control_start(&c,0));
     frame(20); frame(40); assert(!car_control_start(&c,40));
     frame(60); assert(!car_control_start(&c,211));
@@ -29,13 +38,19 @@ static void start(void)
 static void step(uint32 t,int32 l,int32 r)
 {
     uint16 last_l=c.pwm_l,last_r=c.pwm_r,servo=c.servo_us;
+    /* 起步加力窗口内输出是刻意阶跃（顶开静摩擦），不受爬坡限速约束。 */
+    uint8 kicking=(int32)(c.kick_until_ms-t)>0;
     frame(t); car_control_tick(&c,l,r,t);
     assert(c.state==CAR_RUNNING);
     assert(c.pwm_l<=CAR_OPEN_PWM_LIMIT && c.pwm_r<=CAR_OPEN_PWM_LIMIT);
-    assert((int)c.pwm_l-last_l<=CAR_OPEN_PWM_ACCEL);
-    assert((int)c.pwm_r-last_r<=CAR_OPEN_PWM_ACCEL);
-    assert((int)last_l-c.pwm_l<=CAR_OPEN_PWM_DECEL);
-    assert((int)last_r-c.pwm_r<=CAR_OPEN_PWM_DECEL);
+    if(kicking) {
+        assert(c.pwm_l==CAR_OPEN_PWM_KICK && c.pwm_r==CAR_OPEN_PWM_KICK);
+    } else {
+        assert((int)c.pwm_l-last_l<=CAR_OPEN_PWM_ACCEL);
+        assert((int)c.pwm_r-last_r<=CAR_OPEN_PWM_ACCEL);
+        assert((int)last_l-c.pwm_l<=CAR_OPEN_PWM_DECEL);
+        assert((int)last_r-c.pwm_r<=CAR_OPEN_PWM_DECEL);
+    }
     assert(abs((int)c.servo_us-servo)<=CAR_SERVO_SLEW_US);
     assert(c.servo_us>=CAR_SERVO_MIN_US && c.servo_us<=CAR_SERVO_MAX_US);
     assert(c.speed_pi_l.integral==0 && c.speed_pi_r.integral==0);
@@ -54,6 +69,8 @@ int main(void)
 {
     uint32 t;
     int dir;
+    uint16 held_l,held_r,held_servo;
+    float held_speed;
     car_control reference;
     start(); reference=c;
     /* Identical images must yield identical outputs for absent or arbitrary encoders. */
@@ -72,16 +89,28 @@ int main(void)
     for(dir=-1;dir<=1;dir+=2) {
         start();
         for(t=80;t<2080;t+=10) step(t,0,0);
-        v.err_norm=(int16)(dir*800); v.bend_norm=500;
+        set_error((int16)(dir*800)); v.bend_norm=(int16)CAR_TURN_BEND_FULL;
         for(t=2080;t<4080;t+=10) step(t,INT_MIN,INT_MAX);
-        assert(((int)c.servo_us-CAR_SERVO_MID_US)*dir>0);
+        assert(((int)c.servo_us-CAR_SERVO_MID_US)*dir*CAR_SERVO_SIGN>0);
         assert(((int)c.pwm_l-c.pwm_r)*dir>0);
+#if CAR_TURN_SPEED_PLAN
         assert(c.speed_plan==CAR_SPEED_BEND);
-        v.err_norm=0; v.bend_norm=0; v.confidence=64;
+#else
+        assert(c.speed_plan==CAR_SPEED_STRAIGHT);   /* 中途加速已删除：恒定速度 */
+#endif
+        set_error(0); v.bend_norm=0; v.confidence=64;
         for(t=4080;t<6080;t+=10) step(t,0,0);
+#if CAR_TURN_SPEED_PLAN
         assert(c.speed_plan==CAR_SPEED_CAUTIOUS);
+#else
+        assert(c.speed_plan==CAR_SPEED_STRAIGHT);
+#endif
         v.confidence=100; v.far_rows=2; step(6080,0,0);
+#if CAR_TURN_SPEED_PLAN
         assert(c.speed_plan==CAR_SPEED_CAUTIOUS);
+#else
+        assert(c.speed_plan==CAR_SPEED_STRAIGHT);
+#endif
     }
     /* A bad target cannot escape the final per-wheel hard clamp. */
     start();
@@ -95,29 +124,58 @@ int main(void)
 
     start();
     for(t=80;t<2080;t+=10) step(t,0,0);
-    v.valid=0; frame(2080); car_control_tick(&c,0,0,2080);
-    assert(c.state==CAR_RUNNING && !c.pwm_l && !c.pwm_r && !c.speed_target);
-    v.valid=1; step(2100,0,0);
-    assert(c.pwm_l<=CAR_OPEN_PWM_ACCEL && c.steering.derivative==0);
-    v.valid=0; frame(2120); frame(2140); frame(2160);
+    held_l=c.pwm_l; held_r=c.pwm_r; held_servo=c.servo_us; held_speed=c.speed_target;
+    v.valid=0;
+    for(t=2080;t<=2160;t+=20) {
+        frame(t); car_control_tick(&c,0,0,t);
+        assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+        assert(c.servo_us==held_servo && c.speed_target==held_speed);
+    }
+    v.valid=1; step(2180,0,0);
+    assert(c.pwm_l>0 && c.pwm_r>0 && c.steering.derivative==0);
+    held_l=c.pwm_l; held_r=c.pwm_r; held_servo=c.servo_us; held_speed=c.speed_target;
+    v.valid=0;
+    for(t=2200;t<=2260;t+=20) {
+        frame(t); car_control_tick(&c,0,0,t);
+        assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+        assert(c.servo_us==held_servo && c.speed_target==held_speed);
+    }
+    car_control_tick(&c,0,0,2411);
+#if CAR_FRAME_TIMEOUT_STOP
     assert(c.state==CAR_FAULT_IMAGE && !c.pwm_l && !c.pwm_r);
-    v.valid=1; frame(2180); frame(2200); frame(2220);
-    car_control_tick(&c,0,0,2220); assert(c.state==CAR_FAULT_IMAGE);
-    assert(car_control_start(&c,2220));
-    car_control_tick(&c,0,0,2220); assert(!c.pwm_l && !c.pwm_r);
+#else
+    /* 2026-11-27 起帧超时不停车：占空比保持 2260 那一拍的值。 */
+    assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+#endif
+    v.valid=1; frame(2430); frame(2450); frame(2470);
+    assert(car_control_start(&c,2470));
+    car_control_tick(&c,0,0,2470); assert(!c.pwm_l && !c.pwm_r);
     start(); step(80,0,0); car_control_tick(&c,0,0,231);
+#if CAR_FRAME_TIMEOUT_STOP
     assert(c.state==CAR_FAULT_IMAGE && !c.pwm_l);
-    start(); v.junction=1; v.route_used=1; /* A stray route flag cannot bypass stop. */
-    frame(80); car_control_tick(&c,0,0,80); assert(!c.pwm_l && car_control_route(&c)==0);
-    frame(100); frame(120); assert(c.state==CAR_FAULT_JUNCTION);
+#else
+    assert(c.state==CAR_RUNNING && c.pwm_l>0);
+#endif
+    start();
+    for(t=80;t<1080;t+=10) step(t,0,0);
+    held_l=c.pwm_l; held_r=c.pwm_r; held_servo=c.servo_us; held_speed=c.speed_target;
+    v.junction=1; v.route_used=1;
+    for(t=1080;t<=1120;t+=20) {
+        frame(t); car_control_tick(&c,0,0,t);
+        assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+        assert(c.servo_us==held_servo && c.speed_target==held_speed);
+        assert(car_control_route(&c)==0);
+    }
+    v.junction=0; v.route_used=0; step(1140,0,0);
+    assert(c.state==CAR_RUNNING && c.pwm_l>0 && c.pwm_r>0);
     start(); step(80,0,0); car_control_stop(&c,CAR_FAULT_ESTOP);
     frame(100); car_control_tick(&c,0,0,100); assert(c.state==CAR_FAULT_ESTOP && !c.pwm_l);
-    start(); v.err_norm=800; frame(80); v.err_norm=-800; frame(80);
+    start(); set_error(800); frame(80); set_error(-800); frame(80);
     assert(c.steering.error>0); /* Repeated frame cannot change derivative/target. */
-    car_control_init(&c); v.err_norm=0;
+    car_control_init(&c); set_error(0);
     frame(0xffffffd0u); frame(0xffffffe0u); frame(0xfffffff0u);
     assert(car_control_start(&c,4)); step(14,0,0);
-    puts("vision-only: invalid frame cut, recovery ramp, latched faults, restart, timestamp wrap PASS");
+    puts("vision-only: line anomaly hold, timeout and fault stops, restart, timestamp wrap PASS");
 
     /* End-to-end: actual pixels -> image algorithm -> steering and PWM. */
     for(dir=-1;dir<=1;dir+=2) {
@@ -125,18 +183,32 @@ int main(void)
         for(t=20;t<=60;t+=20) { car_image_process(&v); frame(t); }
         assert(car_control_start(&c,60));
         road(dir*18,dir*20);
-        for(t=80;t<680;t+=20) {
+        /* 起步加力后输出从 KICK 按 DECEL 回落，这里给足时间再看差速稳态。 */
+        for(t=80;t<1500;t+=20) {
             car_image_process(&v); assert(v.valid && v.err_norm*dir>0);
             frame(t); car_control_tick(&c,0,0,t);
         }
-        assert(c.state==CAR_RUNNING && ((int)c.servo_us-CAR_SERVO_MID_US)*dir>0);
+        assert(c.state==CAR_RUNNING &&
+               ((int)c.servo_us-CAR_SERVO_MID_US)*dir*CAR_SERVO_SIGN>0);
         assert(c.pwm_l && c.pwm_r && ((int)c.pwm_l-c.pwm_r)*dir>0);
+        held_l=c.pwm_l; held_r=c.pwm_r; held_servo=c.servo_us;
         memset(mt9v03x_image,0,sizeof(mt9v03x_image));
-        for(t=680;t<=720;t+=20) {
+        for(t=1500;t<=1540;t+=20) {
             car_image_process(&v); frame(t); car_control_tick(&c,0,0,t);
         }
+        assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+        assert(c.servo_us==held_servo);
+        car_control_tick(&c,0,0,1540+CAR_FRAME_TIMEOUT_MS+1);
+#if CAR_FRAME_TIMEOUT_STOP
         assert(c.state==CAR_FAULT_IMAGE && !c.pwm_l && !c.pwm_r);
+#else
+        assert(c.state==CAR_RUNNING && c.pwm_l==held_l && c.pwm_r==held_r);
+#endif
     }
-    puts("vision-only: synthetic camera frames to left/right steering, PWM and line-loss stop PASS");
+#if CAR_FRAME_TIMEOUT_STOP
+    puts("vision-only: synthetic frames, line-loss hold, camera-timeout stop PASS");
+#else
+    puts("vision-only: synthetic frames, line-loss hold, camera-timeout hold (no stop) PASS");
+#endif
     return 0;
 }

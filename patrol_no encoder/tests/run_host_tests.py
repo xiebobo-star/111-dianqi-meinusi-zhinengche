@@ -35,7 +35,7 @@ subprocess.run([str(module_exe)], check=True)
 common = [a.cc, '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror',
           '-Wno-unknown-pragmas', '-I'+str(root/'tests'), '-I'+str(root/'user')]
 sources = [str(root/'user'/name) for name in
-           ('car_image.c', 'car_pid.c', 'car_ring.c', 'car_turn.c', 'car_control.c')]
+           ('car_image.c', 'car_pid.c', 'car_ring.c', 'car_turn.c', 'car_control.c', 'car_finish.c')]
 vision_exe = out / 'vision_only_tests.exe'
 subprocess.run(common + sources + ['-x', 'c', str(root/'tests/vision_only_suite.c.txt'),
                                   '-o', str(vision_exe)], check=True)
@@ -48,3 +48,11 @@ for drive in (0, 1):
                    [str(root/'user/car_board.c'), '-x', 'c', str(root/'tests/board_suite.c.txt'),
                     '-o', str(board_exe)], check=True)
     subprocess.run([str(board_exe)], check=True)
+
+# Bright-road scanner and pure-vision fork/branch-selection regressions.
+for suite, exe_name in (('white_road_suite.c.txt', 'white_road_tests.exe'),
+                        ('fork_suite.c.txt', 'fork_tests.exe')):
+    suite_exe = out / exe_name
+    subprocess.run(common + sources + ['-x', 'c', str(root/'tests'/suite),
+                                      '-o', str(suite_exe)], check=True)
+    subprocess.run([str(suite_exe)], check=True)

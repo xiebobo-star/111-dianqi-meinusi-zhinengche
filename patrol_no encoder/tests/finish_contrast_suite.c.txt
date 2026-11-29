@@ -1,0 +1,110 @@
+/* Raw gray contrast must work even when the marker is outside the white range. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "car_finish.h"
+
+static uint8 frame[MT9V03X_H][MT9V03X_W];
+static car_finish_observation obs;
+
+static void road(int left, int width, int value)
+{
+    int y;
+    memset(frame, 10, sizeof(frame));
+    for(y=0; y<MT9V03X_H; y++) memset(&frame[y][left], value, (size_t)width);
+}
+static void patch(int top, int bottom, int left, int width, int value)
+{
+    int y;
+    for(y=top; y<=bottom; y++) memset(&frame[y][left], value, (size_t)width);
+}
+static void detect(void) { car_finish_detect(frame[0], &obs); }
+
+int main(void)
+{
+    int value, y, x;
+    /* Solid dark/bright bands; no five alternating bars or tracking threshold dependency. */
+    for(value=20; value<=250; value+=10) {
+        if(value>140 && value<220) continue;
+        road(50,88,180); patch(96,103,50,88,value); detect();
+        assert(obs.visible && obs.ready && obs.y==103);
+        assert(obs.path==1 && obs.rows==8);
+    }
+    road(50,88,180); patch(44,103,50,88,50); detect();
+    assert(obs.ready && obs.rows==60 && obs.path==1);
+    road(80,28,180); patch(96,103,80,28,120); detect(); assert(obs.ready);
+    road(58,88,180); patch(96,103,58,88,120); detect(); assert(obs.ready);
+    road(50,88,180); patch(65,72,50,88,120); detect();
+    assert(obs.visible && obs.ready && obs.y==72);
+
+    /* Perspective: the lane narrows toward the far side of the cloth. */
+    memset(frame,10,sizeof(frame));
+    for(y=0; y<MT9V03X_H; y++) {
+        int width=24+y/2, left=94-width/2;
+        memset(&frame[y][left],(y>=44 && y<=103)?50:180,(size_t)width);
+    }
+    detect(); assert(obs.ready && obs.path==1 && obs.rows==60);
+
+    /* Wrinkles/highlights below 30% coverage must not hide the cloth. */
+    road(50,88,180); patch(96,103,50,88,80);
+    for(y=96;y<=103;y++) for(x=50;x<138;x+=5) frame[y][x]=180;
+    detect(); assert(obs.ready);
+
+    /* Slightly slanted tape has partial coverage in its boundary rows. */
+    road(50,88,180);
+    for(x=50;x<138;x++) for(y=96+(x-50)/18;y<=103+(x-50)/18;y++) frame[y][x]=110;
+    detect(); assert(obs.ready && obs.y>=103 && obs.y<=107);
+
+    road(50,88,180); detect(); assert(!obs.visible);
+    road(50,88,120); detect(); assert(!obs.visible); /* whole exposure changed */
+    road(50,88,180); patch(96,103,50,88,155); detect(); assert(!obs.visible);
+    road(50,88,180); patch(103,103,50,88,110); detect(); assert(!obs.visible);
+    road(50,88,180); patch(96,103,80,25,110); detect(); assert(!obs.visible);
+    road(50,88,180); patch(96,103,2,30,180); detect(); assert(!obs.visible);
+    /* The cloth is ahead: its far edge is outside the top of the camera image. */
+    road(50,88,180); patch(0,103,50,88,110); detect();
+    assert(obs.visible && obs.ready && obs.path==3 && obs.y==103);
+    road(50,88,180); patch(96,119,50,88,50); detect(); assert(obs.ready && obs.path==2 && obs.y==119);
+    for(y=0;y<MT9V03X_H;y++) memset(&frame[y][50],90+y/2,88);
+    detect(); assert(!obs.visible); /* smooth lighting gradient */
+    memset(frame,0,sizeof(frame)); detect(); assert(!obs.visible);
+    memset(frame,255,sizeof(frame)); detect(); assert(!obs.visible);
+
+    /* Contrast, coverage and height boundaries of the replacement module. */
+    road(50,88,180); patch(96,103,50,88,141); detect(); assert(!obs.visible);
+    road(50,88,180); patch(96,103,50,88,140); detect(); assert(obs.ready);
+    road(50,88,180); patch(96,103,63,62,110); detect(); assert(obs.ready);
+    road(50,88,180); patch(96,103,64,61,110); detect(); assert(!obs.visible);
+    road(50,88,180); patch(100,103,50,88,110); detect(); assert(obs.ready && obs.rows==4);
+    road(50,88,180); patch(34,103,50,88,110); detect(); assert(obs.ready && obs.rows==70);
+    road(50,88,180); patch(33,103,50,88,110); detect(); assert(!obs.visible);
+    /* Two strips cannot be joined through one normal row to invent a broad strip. */
+    road(50,88,180); patch(98,98,50,88,110); patch(100,100,50,88,110);
+    detect(); assert(!obs.visible);
+    road(50,88,240); patch(96,103,50,88,100); detect(); assert(obs.ready);
+    road(50,88,180); patch(116,119,50,88,50); detect(); assert(obs.ready && obs.path==2);
+    road(50,88,180); patch(117,119,50,88,50); detect(); assert(!obs.visible);
+    road(50,88,180); patch(119,119,50,88,50); detect(); assert(!obs.visible);
+    road(50,88,180); patch(101,103,50,88,110); detect(); assert(!obs.visible);
+    road(50,88,180);
+    for(x=55;x<130;x+=12) patch(96,103,x,4,20);
+    detect(); assert(!obs.visible); /* Old sparse stripes are not a solid band. */
+    road(0,188,180); patch(96,103,0,188,50); detect(); assert(obs.ready && obs.path==1);
+    road(9,170,180); patch(96,103,9,170,50); detect(); assert(obs.ready);
+    road(0,188,180); detect(); assert(!obs.visible);
+    road(50,88,180); patch(0,40,50,88,50); detect(); assert(obs.ready && obs.path==3);
+    road(50,88,180);
+    for(x=50;x<138;x++) for(y=0;y<=40+(x-50)/18;y++) frame[y][x]=50;
+    detect(); assert(obs.ready && obs.path==3 && obs.y>=40 && obs.y<=44);
+    road(50,88,180); patch(0,15,50,88,50); detect(); assert(obs.ready && obs.rows==4);
+    road(50,88,180); patch(0,14,50,88,50); detect(); assert(!obs.visible);
+    road(50,88,180); patch(0,40,50,88,150); detect(); assert(!obs.visible);
+    road(50,88,180); patch(0,40,80,25,50); detect(); assert(!obs.visible);
+    road(50,88,180); patch(0,40,0,30,50); detect(); assert(!obs.visible);
+    road(50,88,180); patch(0,40,50,88,50); patch(20,23,50,88,180);
+    detect(); assert(!obs.visible || obs.path!=3); /* Do not stitch the front band through a white row. */
+    road(50,88,180); patch(0,40,50,88,50); patch(0,0,50,88,180); detect();
+    assert(obs.ready); /* the excluded far rows 0..11 do not dictate detection */
+    puts("PASS: raw contrast, dark/bright/thick/narrow/perspective bands and negative fixtures");
+    return 0;
+}

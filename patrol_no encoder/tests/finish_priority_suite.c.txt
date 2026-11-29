@@ -1,0 +1,153 @@
+/* Exercise the actual main-loop dispatch, board stop and PIT outputs with host hardware. */
+#define main existing_main_loop_main
+#include "main_loop_suite.c.txt"
+#undef main
+#include "../user/car_board.c"
+
+static void road(int left, int width)
+{
+    int y;
+    memset(cam_frame,0,sizeof(cam_frame));
+    for(y=0;y<MT9V03X_H;y++) memset(&cam_frame[y][left],160,(size_t)width);
+}
+static void band(int top,int bottom)
+{
+    int y;
+    for(y=top;y<=bottom;y++) memset(cam_frame[y],0,MT9V03X_W);
+}
+static void detect(void)
+{
+    car_finish_detect(cam_frame[0],&cam_finish_obs);
+}
+static void prepare_running(int phase)
+{
+    unsigned i;
+    car_board_init();
+    road(50,88);
+    car_image_set_threshold(80);
+    car_image_process_gray(cam_frame[0],&cam_info);
+    assert(cam_info.valid);
+    for(i=0;i<CAR_START_GOOD_FRAMES;i++) {
+        fake_ms=100+i*25;
+        car_board_vision(&cam_info,fake_ms);
+    }
+    assert(car_board_start());
+    car_finish_reset(&cam_finish,fake_ms);
+    fake_ms+=25;
+    car_board_vision(&cam_info,fake_ms);
+    car_board_tick();
+    assert(duty[0] && duty[1]);
+    controller.visual_ring_phase=(uint8)phase;
+    controller.ring_direction=-1;
+    controller.ring_hold_us=CAR_RING_HOLD_US;
+    fake_ms=2000;
+}
+int main(void)
+{
+    int phase,invalid,i,marker;
+    car_finish_state s;
+    car_image_init();
+    car_image_set_threshold(80);
+    road(50,88); detect(); assert(!cam_finish_obs.ready);
+    band(96,103); detect(); assert(cam_finish_obs.ready && cam_finish_obs.y==103);
+    road(80,28); band(99,103); detect(); assert(cam_finish_obs.ready);
+    road(50,88); band(70,77); detect(); assert(cam_finish_obs.visible && cam_finish_obs.ready);
+    road(50,88); band(103,103); detect(); assert(!cam_finish_obs.ready);
+    road(50,88); band(119,119); detect(); assert(!cam_finish_obs.ready);
+    road(50,88); band(96,119); detect(); assert(cam_finish_obs.ready && cam_finish_obs.path==2);
+    memset(cam_frame,0,sizeof(cam_frame)); detect(); assert(!cam_finish_obs.ready);
+    road(50,88); memset(&cam_frame[103][4],0,30); detect(); assert(!cam_finish_obs.ready);
+    /* A solid brightness band still inside the tracking white range. */
+    road(50,88);
+    for(i=99;i<=103;i++) memset(&cam_frame[i][50],110,88);
+    detect(); assert(cam_finish_obs.ready && cam_finish_obs.path==1);
+
+    car_finish_reset(&s,100);
+    assert(!car_finish_update(&s,1,90) && s.gate==CAR_FINISH_GATE_PRE);
+    assert(!car_finish_update(&s,1,125) && s.on_frames==1 && s.gate==CAR_FINISH_GATE_COUNT);
+    assert(!car_finish_update(&s,1,150) && s.on_frames==2);
+    assert(car_finish_update(&s,1,175) && s.gate==CAR_FINISH_GATE_STOP); /* first sighting, no startup grace */
+    assert(!car_finish_update(&s,1,200) && s.gate==CAR_FINISH_GATE_HOLD);
+    for(i=0;i<5;i++) assert(!car_finish_update(&s,0,225+i*25));
+    assert(s.phase==CAR_FINISH_DONE);
+    car_finish_reset(&s,100);
+    assert(!car_finish_update(&s,1,125));
+    assert(!car_finish_update(&s,1,1700)); /* long gap clears evidence */
+    assert(s.gate==CAR_FINISH_GATE_GAP && s.on_frames==1);
+    assert(!car_finish_update(&s,1,1700)); /* duplicate frame */
+    assert(s.gate==CAR_FINISH_GATE_DUP && s.on_frames==1);
+    assert(!car_finish_update(&s,1,1699) && s.gate==CAR_FINISH_GATE_BACK && s.on_frames==1);
+    assert(!car_finish_update(&s,1,1725));
+    assert(!car_finish_update(&s,0,1750)); /* negative breaks streak */
+    assert(s.gate==CAR_FINISH_GATE_WAIT && !s.on_frames);
+    assert(!car_finish_update(&s,1,1775));
+    assert(!car_finish_update(&s,1,1800));
+    assert(car_finish_update(&s,1,1825));
+    assert(!car_finish_update(&s,1,1850)); /* one event only */
+
+    for(phase=CAR_RING_LINE;phase<=CAR_RING_REARM;phase++) {
+        for(marker=0;marker<6;marker++)
+        for(invalid=0;invalid<=1;invalid++) {
+            prepare_running(phase);
+            road(50,88); band(96,103);
+            if(marker==1 || marker==2) for(i=96;i<=103;i++) memset(&cam_frame[i][50],marker==1?110:250,88);
+            if(marker==3) band(96,119);
+            if(marker==4) { road(50,88); band(70,77); }
+            if(marker==5) { road(50,88); band(0,70); }
+            cam_info.valid=(uint8)!invalid;
+            cam_info.ring_in=1; cam_info.ring_abc=7; /* competing entry / C event */
+            for(i=0;i<3;i++) {
+                fake_ms+=25;
+                cam_vision_control(fake_ms);
+                if(i<2) assert(controller.state==CAR_RUNNING && duty[0] && duty[1]);
+            }
+            assert(controller.state==CAR_FAULT_FINISH);
+            assert(!duty[0] && !duty[1] && !controller.pwm_l && !controller.pwm_r);
+            assert(!controller.speed_plan && !controller.kick_until_ms);
+            assert(controller.visual_ring_phase==CAR_RING_LINE);
+            assert(!strcmp(car_control_state_name(controller.state),"BLACK STOP"));
+            /* Repeated valid frames, PIT, key stop and emergency stop cannot revive outputs. */
+            road(50,88);
+            car_image_process_gray(cam_frame[0],&cam_info);
+            for(i=0;i<8;i++) {
+                fake_ms+=25; cam_vision_control(fake_ms); car_board_tick();
+                assert(controller.state==CAR_FAULT_FINISH && !duty[0] && !duty[1]);
+            }
+            car_board_stop(); car_board_stop_reason(CAR_FAULT_ESTOP);
+            assert(controller.state==CAR_FAULT_FINISH && !duty[0] && !duty[1]);
+            car_board_status(&cam_control); cam_screen_refresh(&cam_info); /* text bounds */
+            assert(!car_board_start()); /* stop clears the fresh-good-frame gate */
+            for(i=0;i<3;i++) { fake_ms+=25; cam_vision_control(fake_ms); }
+            assert(car_board_start()); /* explicit restart still uses the original gate */
+            car_finish_reset(&cam_finish,fake_ms);
+            assert(cam_finish.phase==CAR_FINISH_WAIT && !cam_finish.on_frames);
+        }
+    }
+    prepare_running(CAR_RING_WAIT_C);
+    road(50,88); band(96,103);
+    cam_vision_control(fake_ms-200); /* stale black frame cannot stop / count */
+    assert(controller.state==CAR_RUNNING && !cam_finish.on_frames);
+    assert(cam_finish.gate==CAR_FINISH_GATE_STALE && cam_finish_age_ms==200);
+    car_board_status(&cam_control); cam_screen_refresh(&cam_info);
+    /* Reproduce the screenshot's F=R=1, Y=119 at ~23fps: first encounter must stop. */
+    prepare_running(CAR_RING_LINE);
+    fake_ms=175; /* only 25ms since successful start */
+    road(50,88); band(96,119);
+    for(i=0;i<3;i++) {
+        fake_ms+=43;
+        cam_vision_control(fake_ms);
+        assert(cam_finish_obs.visible && cam_finish_obs.ready && cam_finish_obs.y==119);
+        if(i<2) assert(controller.state==CAR_RUNNING && cam_finish.on_frames==i+1);
+    }
+    assert(controller.state==CAR_FAULT_FINISH && !duty[0] && !duty[1]);
+    assert(cam_finish.gate==CAR_FINISH_GATE_STOP);
+    car_finish_reset(&s,0xfffffff0u);
+    assert(!car_finish_update(&s,1,0xfffffff1u));
+    assert(!car_finish_update(&s,1,28u));
+    assert(car_finish_update(&s,1,71u)); /* timer wrap remains valid */
+    /* Worst-size values must fit the formatting buffers before screen truncation. */
+    cam_info.ring_abc=255; cam_info.ring_in=255; cam_info.ring_entry_count=65535;
+    car_board_status(&cam_control); cam_screen_refresh(&cam_info); cam_wait_screen();
+    puts("PASS: finish geometry, debounce, all six ring phases, invalid road, immediate PWM zero and latch");
+    return 0;
+}

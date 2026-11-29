@@ -1,0 +1,240 @@
+/* Actual image implementation, including candidate-level negative fixtures. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "../user/car_image.c"
+#undef assert
+#define assert(c) do { if(!(c)) { fprintf(stderr,"ABC failure line %d: %s\n",__LINE__,#c); exit(1); } } while(0)
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+static void fixture(car_image_info_struct *v)
+{
+    int n;
+    memset(v,0,sizeof(*v));
+    for(n=0;n<CAR_IMG_SCAN_ROWS;n++) {
+        v->cand_cnt[n]=1;
+        v->cand_left[n][0]=(uint8)(n>=40 ? 40 : n>=30 ? 0 : n>=27 ? 50 : n>=13 ? 65 : n>=10 ? 50 : 0);
+        v->cand_right[n][0]=150;
+    }
+}
+
+static void geometry(void)
+{
+    car_image_info_struct v;
+    int n;
+    fixture(&v); assert(img_ring_abc_scan(&v));
+    assert(v.ring_abc==7 && v.ring_abc_row[0]>v.ring_abc_row[1] &&
+           v.ring_abc_row[1]>=v.ring_abc_row[2]);
+    fixture(&v); for(n=30;n<40;n++) v.cand_left[n][0]=40;
+    assert(!img_ring_abc_scan(&v)); /* A absent */
+    fixture(&v); for(n=10;n<30;n++) v.cand_left[n][0]=0;
+    assert(!img_ring_abc_scan(&v)); /* B absent */
+    fixture(&v); for(n=0;n<10;n++) v.cand_left[n][0]=65;
+    assert(!img_ring_abc_scan(&v)); /* C absent: open fork */
+    fixture(&v); v.cand_cnt[20]=0;
+    assert(!img_ring_abc_scan(&v)); /* missing row */
+    fixture(&v); v.cand_left[41][0]=0;
+    assert(!img_ring_abc_scan(&v)); /* A is a spike without near-side boundary support. */
+    fixture(&v); for(n=10;n<30;n++) v.cand_left[n][0]=30;
+    v.cand_left[26][0]=65; v.cand_left[22][0]=65; v.cand_left[18][0]=65;
+    assert(!img_ring_abc_scan(&v)); /* Three separate spikes are not a supported B. */
+    fixture(&v); for(n=10;n<30;n++) v.cand_left[n][0]=30;
+    v.cand_left[22][0]=60; v.cand_left[21][0]=100; v.cand_left[20][0]=60;
+    assert(!img_ring_abc_scan(&v)); /* A lone tall peak has no supported B tip. */
+    fixture(&v); v.cand_left[10][0]=12; v.cand_left[11][0]=12;
+    assert(!img_ring_abc_scan(&v)); /* C must have a real closing step. */
+    fixture(&v); for(n=10;n<30;n++) v.cand_left[n][0]=65;
+    assert(!img_ring_abc_scan(&v)); /* Flat island edge has no B-to-C recession. */
+    fixture(&v); v.cand_right[25][0]=187;
+    assert(!img_ring_abc_scan(&v)); /* opposite side also opens */
+    fixture(&v); for(n=10;n<30;n++) v.cand_left[n][0]=0;
+    v.cand_left[20][0]=65;
+    assert(!img_ring_abc_scan(&v)); /* isolated B noise */
+}
+
+
+static void bc_fixture(car_image_info_struct *v)
+{
+    int n;
+    memset(v,0,sizeof(*v));
+    for(n=0;n<CAR_IMG_SCAN_ROWS;n++) {
+        v->cand_cnt[n]=1; v->cand_right[n][0]=150;
+        v->cand_left[n][0]=(uint8)(n<=20?40:n<38?0:20);
+    }
+    v->cand_left[38][0]=40; v->cand_left[39][0]=60;
+    v->cand_left[40][0]=62; v->cand_left[41][0]=60;
+    v->cand_left[42][0]=40;
+}
+static void bc_geometry(void)
+{
+    car_image_info_struct v;
+    int n;
+    bc_fixture(&v); img_ring_bc_scan(&v);
+    assert((v.ring_abc&6)==6 && v.ring_abc_row[2]==20);
+    assert(v.ring_abc_row[1]>v.ring_abc_row[2]);
+    bc_fixture(&v); for(n=38;n<60;n++) v.cand_left[n][0]=0;
+    img_ring_bc_scan(&v); assert(v.ring_abc==4); /* B has left the view; independent C remains. */
+    bc_fixture(&v); for(n=0;n<=20;n++) v.cand_left[n][0]=0;
+    img_ring_bc_scan(&v); assert(!(v.ring_abc&4)); /* No closure. */
+    bc_fixture(&v); v.cand_cnt[19]=0;
+    img_ring_bc_scan(&v); assert(!(v.ring_abc&4));
+    bc_fixture(&v); v.cand_right[19][0]=187;
+    img_ring_bc_scan(&v); assert(!(v.ring_abc&4)); /* Both sides open. */
+    bc_fixture(&v); for(n=0;n<=20;n++) v.cand_left[n][0]=0;
+    v.cand_left[20][0]=40;
+    img_ring_bc_scan(&v); assert(!(v.ring_abc&4)); /* One-pixel/one-row corner is not C. */
+    memset(&v,0,sizeof(v)); img_ring_bc_scan(&v); assert(!v.ring_abc);
+    /* Run the supplementary silhouette through thresholding and real white connectivity. */
+    bc_fixture(&v);
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    for(n=0;n<120;n++) {
+        int x;
+        for(x=v.cand_left[n/2][0];x<=150;x++) mt9v03x_image[n][x]=CAR_IMG_WHITE_MAX;
+    }
+    car_image_init();car_image_set_threshold(100);
+    car_image_process_gray(&mt9v03x_image[0][0],&v);
+    assert((v.ring_abc&6)==6 && v.ring_road_ready && !v.ring_in && !v.ring_zone);
+    memset(mt9v03x_image[60],50,188);
+    car_image_process_gray(&mt9v03x_image[0][0],&v);
+    assert(!(v.ring_abc&4)); /* C beyond a black seam is not road evidence. */
+
+}
+/* Off-center C points at both quarter positions must survive the actual image pipeline. */
+static void c_position_geometry(void)
+{
+    car_image_info_struct v;
+    int side,delta,x,y,target,right;
+    for(side=1;side<=3;side+=2) for(delta=-6;delta<=6;delta+=6) {
+        target=CAR_IMG_W*side/4+delta;
+        right=target+40; if(right>183) right=183;
+        bc_fixture(&v);
+        memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+        for(y=0;y<CAR_IMG_H;y++) {
+            int left=v.cand_left[y/2][0]+target-40;
+            for(x=left;x<=right;x++) mt9v03x_image[y][x]=CAR_IMG_WHITE_MAX;
+        }
+        car_image_init();car_image_set_threshold(100);
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(v.valid && v.ring_road_ready && (v.ring_abc&4));
+        assert(v.ring_abc_x[2]==target && v.ring_abc_row[2]==20);
+        assert(!v.ring_in && !v.ring_zone); /* Partial C cannot arm an entrance. */
+        memset(mt9v03x_image[60],50,CAR_IMG_W);
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(!(v.ring_abc&4)); /* Off-center permission cannot bypass a black seam. */
+    }
+}
+
+/* Independent C near the left/right eighth-width positions; B is no longer visible. */
+static void c_eighth_geometry(void)
+{
+    car_image_info_struct v;
+    int side,delta,x,y,target,right;
+    for(side=1;side<=7;side+=6) for(delta=-3;delta<=3;delta+=3) {
+        target=CAR_IMG_W*side/8+delta;
+        right=target+25; if(right>183) right=183;
+        memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+        for(y=0;y<CAR_IMG_H;y++) {
+            int left=y/2<=20 ? target : target-20;
+            assert(left>=0 && right-left+1>=CAR_IMG_ROAD_MIN_LEN);
+            for(x=left;x<=right;x++) mt9v03x_image[y][x]=CAR_IMG_WHITE_MAX;
+        }
+        car_image_init();car_image_set_threshold(100);
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(v.valid && v.ring_road_ready && (v.ring_abc&4));
+        assert(v.ring_abc_x[2]==target && v.ring_abc_row[2]==20);
+        assert(!v.ring_in && !v.ring_zone); /* Single C cannot replace strict entry ABC. */
+        memset(mt9v03x_image[60],50,CAR_IMG_W);
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(!(v.ring_abc&4));
+    }
+    puts("PASS: C at left/right eighth positions +/-3 columns; black seams rejected");
+}
+
+static void route_geometry(void)
+{
+    car_image_info_struct v;
+    int y,x,side,n,k,contained;
+    for(side=-1;side<=1;side+=2) {
+        car_image_init(); car_image_set_threshold(100); car_image_set_route((int16)side);
+        memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+        for(y=0;y<120;y++) for(x=40;x<=150;x++)
+            if(y>=82 || (x>=50 && x<=88) || (x>=100 && x<=140)) mt9v03x_image[y][x]=CAR_IMG_WHITE_MAX;
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(v.valid && v.ring_road_ready);
+        assert(side<0 ? v.center[27]<90 : v.center[27]>100);
+        for(n=0;n<60;n++) if(v.row_flag[n]==CAR_ROW_FLAG_REAL) {
+            contained=0;
+            for(k=0;k<v.cand_cnt[n];k++)
+                if(v.center[n]>=v.cand_left[n][k] && v.center[n]<=v.cand_right[n][k]) contained=1;
+            assert(contained);
+        }
+        /* A full black seam, including skipped rows, cannot be crossed to reach the ring branch. */
+        memset(mt9v03x_image[80],50,188);
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        assert(!v.cand_cnt[27] && v.row_flag[27]==CAR_ROW_FLAG_LOST);
+    }
+    car_image_init();
+}
+
+static void frame(FILE *f,car_image_info_struct *v)
+{
+    assert(fread(mt9v03x_image,1,sizeof(mt9v03x_image),f)==sizeof(mt9v03x_image));
+    car_image_process_gray(&mt9v03x_image[0][0],v);
+}
+
+int main(int argc,char **argv)
+{
+    car_image_info_struct v;
+    FILE *f;
+    int expected;
+    assert(!CAR_RING_ENTRY_ANGLE_ENABLE);
+    geometry();
+    bc_geometry();
+    c_position_geometry();
+    c_eighth_geometry();
+    route_geometry();
+    if(argc==1) { puts("ABC geometry: PASS"); return 0; }
+    assert(argc==3 || argc==4);
+    expected=atoi(argv[2]);
+    f=fopen(argv[1],"rb"); assert(f);
+    car_image_init();
+    car_image_set_ring_entry_gate(0); /* even a closed old gate cannot block defaults */
+    frame(f,&v); fclose(f);
+    assert(expected==7 ? v.ring_abc==7 : v.ring_abc!=7);
+    if(expected==7) {
+        assert(v.ring_zone && !v.ring_in && !v.ring_aim);
+        assert(v.ring_abc_row[0]>v.ring_abc_row[1]);
+        if(argc==4) {
+            int n, entries=0;
+            f=fopen(argv[3],"rb"); assert(f);
+            /* New threshold adapts across frames as it does on the vehicle. */
+            for(n=0;n<12;n++) { rewind(f); frame(f,&v); entries+=v.ring_in; }
+            fclose(f);
+            assert(entries==1 && v.ring_entry_count==1);
+            assert(!v.ring_in && !v.ring_aim && !v.ring_exit);
+            assert(v.ring_abc!=7); /* Partial BC diagnostics may be present without A. */
+            assert(!v.ring_zone); /* entry consumes the armed program */
+            for(n=0;n<650;n++) {
+                car_image_process_gray(&mt9v03x_image[0][0],&v);
+                assert(!v.ring_in && !v.ring_exit && !v.ring_aim && v.ring_entry_count==1);
+            }
+            f=fopen(argv[1],"rb"); assert(f);
+            {
+                int seen=0;
+                for(n=0;n<8;n++) {
+                    rewind(f); frame(f,&v);
+                    seen |= (v.ring_abc==7);
+                    assert(!v.ring_in && !v.ring_exit); /* Entry remains image-based, no exit phase. */
+                }
+                assert(seen); /* allow the threshold to settle after the scene change */
+            }
+            fclose(f);
+            f=fopen(argv[3],"rb"); assert(f); entries=0;
+            for(n=0;n<12;n++) { rewind(f); frame(f,&v); entries+=v.ring_in; }
+            fclose(f);
+            assert(entries==1 && v.ring_entry_count==2);
+        }
+    } else assert(!v.ring_zone && !v.ring_in);
+    puts("ABC image/state: PASS");
+    return 0;
+}

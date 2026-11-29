@@ -1,0 +1,158 @@
+/* Actual pixels -> measured green centers -> plan -> timed outputs. */
+#include "car_control.h"
+#include "car_turn.h"
+#include <stdlib.h>
+#define assert(condition) do { if(!(condition)) { fprintf(stderr, "centerline failure line %d: %s\n", __LINE__, #condition); exit(1); } } while(0)
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+static car_image_info_struct road(int shift, int direction)
+{
+    car_image_info_struct v;
+    int y,x;
+    memset(mt9v03x_image,0,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) {
+        int center=CAR_IMG_CENTER+shift+direction*(105-y)/3;
+        for(x=center-15;x<=center+15;x++)
+            if(x>=0 && x<CAR_IMG_W) mt9v03x_image[y][x]=160;
+    }
+    car_image_init();
+    car_image_process(&v);
+    assert(v.valid && v.valid_rows==CAR_IMG_SCAN_ROWS);
+    return v;
+}
+
+static car_turn_output plan(const car_image_info_struct *v)
+{
+    car_pid_pd pd;
+    car_pid_pd_reset(&pd);
+    return car_turn_plan(&pd,v,25);
+}
+
+/* Piecewise centerline with independently controlled near/mid/far geometry. */
+static car_image_info_struct shaped_road(int near,int mid,int far)
+{
+    car_image_info_struct v;
+    int y,x,offset;
+    memset(mt9v03x_image,0,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) {
+        if(y>=105) offset=near;
+        else if(y>=55) offset=mid+(near-mid)*(y-55)/50;
+        else if(y>=9) offset=far+(mid-far)*(y-9)/46;
+        else offset=far;
+        for(x=CAR_IMG_CENTER+offset-14;x<=CAR_IMG_CENTER+offset+14;x++)
+            if(x>=0 && x<CAR_IMG_W) mt9v03x_image[y][x]=160;
+    }
+    car_image_init(); car_image_process(&v);
+    assert(v.valid && v.valid_rows==CAR_IMG_SCAN_ROWS);
+    return v;
+}
+
+static void direction_checks(void)
+{
+    int dir,i,flag;
+    for(dir=-1;dir<=1;dir+=2) {
+        car_image_info_struct v=road(0,dir), other;
+        car_turn_output actual=plan(&v);
+        assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>5);
+        v=road(dir*15,0); actual=plan(&v);
+        assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>10);
+
+        /* Bend entirely above the local windows: decelerate without cutting in. */
+        v=shaped_road(0,0,dir*35); actual=plan(&v);
+        assert(fabsf(actual.steer_us-CAR_SERVO_MID_US)<2);
+        assert(actual.speed<CAR_SPEED_STRAIGHT);
+        /* As the bend reaches the mid window, a directed turn is needed. */
+        v=shaped_road(0,dir*24,dir*45); actual=plan(&v);
+        assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>20);
+        /* Both local centers lie on one side, but the distant road turns back.
+         * The old N + .55*(far-near) nearly cancels for 56/34/10 weights. */
+        v=shaped_road(dir*46,dir*56,-dir*30); actual=plan(&v);
+        assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>60);
+        other=v;
+        for(i=0;i<CAR_IMG_ROW_MID-2;i++) other.center[i]=CAR_IMG_CENTER+dir*20;
+        other.err_norm=-v.err_norm;
+        assert(fabsf(plan(&other).steer_us-actual.steer_us)<0.01f);
+        /* Near offset must not prevent turning when the local path crosses ahead. */
+        v=shaped_road(dir*40,-dir*40,-dir*60); actual=plan(&v);
+        assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir< -15);
+
+        for(flag=CAR_ROW_FLAG_LOST;flag<=CAR_ROW_FLAG_FIX;flag+=2) {
+            v=road(dir*15,0);
+            for(i=CAR_IMG_ROW_MID-2;i<=CAR_IMG_ROW_MID+2;i++) {
+                v.row_flag[i]=(uint8)flag; v.center[i]=(uint8)(CAR_IMG_CENTER-dir*60);
+            }
+            actual=plan(&v);
+            assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>10);
+            assert(actual.speed<=CAR_SPEED_CAUTIOUS);
+            /* Both windows missing: nearest REAL row, not poisoned LOST/FIX. */
+            for(i=CAR_IMG_ROW_NEAR-2;i<=CAR_IMG_ROW_NEAR+2;i++) {
+                v.row_flag[i]=(uint8)flag; v.center[i]=(uint8)(CAR_IMG_CENTER-dir*60);
+            }
+            actual=plan(&v);
+            assert((actual.steer_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>10);
+            assert(actual.speed<=CAR_SPEED_CAUTIOUS);
+        }
+    }
+    {
+        car_image_info_struct v=road(0,0);
+        assert(fabsf(plan(&v).steer_us-CAR_SERVO_MID_US)<0.01f);
+        /* One corrupt scan row cannot dictate a large steering step. */
+        v.center[CAR_IMG_ROW_MID]+=25;
+        assert(fabsf(plan(&v).steer_us-CAR_SERVO_MID_US)<10);
+        memset(v.row_flag,0,sizeof(v.row_flag));
+        assert(plan(&v).speed==0);
+    }
+    puts("centerline: far-only bend, local bend, opposing far segment, crossing, missing rows PASS");
+}
+
+static void output_checks(void)
+{
+    int dir;
+    for(dir=-1;dir<=1;dir+=2) {
+        car_control c;
+        car_image_info_struct v=road(0,0);
+        uint32 t;
+        car_control_init(&c);
+        assert(!car_control_start(&c,0));
+        for(t=25;t<=75;t+=25) car_control_vision(&c,&v,t);
+        assert(car_control_start(&c,75));
+        v=road(0,dir);
+        for(t=100;t<=2100;t+=CAR_CONTROL_MS) {
+            uint16 previous=c.servo_us;
+            car_control_vision(&c,&v,t);
+            car_control_tick(&c,0,0,t);
+            assert(fabsf((float)c.servo_us-previous)<=CAR_SERVO_SLEW_US);
+            assert(c.servo_us>=CAR_SERVO_MIN_US && c.servo_us<=CAR_SERVO_MAX_US);
+            assert(c.pwm_l<=CAR_OPEN_PWM_LIMIT && c.pwm_r<=CAR_OPEN_PWM_LIMIT);
+        }
+        assert(((int)c.servo_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*dir>0);
+        assert(((int)c.pwm_l-c.pwm_r)*dir>0);
+        v=road(0,0);
+        for(;t<=4100;t+=CAR_CONTROL_MS) {
+            car_control_vision(&c,&v,t); car_control_tick(&c,0,0,t);
+        }
+        assert(c.servo_us>=CAR_SERVO_MID_US-1 && c.servo_us<=CAR_SERVO_MID_US+1);
+        {
+            uint16 pwm_keep_l=c.pwm_l, pwm_keep_r=c.pwm_r;
+            car_control_tick(&c,0,0,c.frame_ms+CAR_FRAME_TIMEOUT_MS+1);
+#if CAR_FRAME_TIMEOUT_STOP
+            assert(c.state==CAR_FAULT_IMAGE && !c.pwm_l && !c.pwm_r);   /* 老行为：超时锁停 */
+#else
+            /* 默认（2026-11-27 起）：帧超时不停车，占空比保持上一拍。 */
+            assert(c.state==CAR_RUNNING && c.pwm_l==pwm_keep_l && c.pwm_r==pwm_keep_r);
+#endif
+        }
+    }
+    puts("centerline: timed servo/differential outputs, corner exit, start gate, timeout PASS");
+}
+
+int main(void)
+{
+    direction_checks();
+    output_checks();
+    return 0;
+}

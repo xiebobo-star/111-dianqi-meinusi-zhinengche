@@ -1,0 +1,2 @@
+# Preserve the existing bytes, especially GBK + CRLF firmware sources.
+* -text

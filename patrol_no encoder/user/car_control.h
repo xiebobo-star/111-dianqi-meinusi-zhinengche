@@ -1,32 +1,97 @@
+/*********************************************************************************************************************
+* TC264 智能车 —— 控制状态和调度接口  car_control.h
+*
+* car_control 保存图像时效、转向历史、轮速目标、PWM 和运行状态。
+* 算法层不直接访问引脚；实际读写和互斥由 car_board.c 负责。
+* 注意速度单位随 CAR_VISION_ONLY 改变，不能把开环占空比当成实测车速。
+********************************************************************************************************************/
 #ifndef CAR_CONTROL_H
 #define CAR_CONTROL_H
 #include "car_image.h"
 #include "car_pid.h"
 #include "car_ring.h"
+// 状态含义：STOP 停车、RUN 运行；IMAGE 相机超时、JUNCTION 保留的岔路故障名。
+// ENCODER 编码器异常、STALL 堵转、ESTOP 键4急停、IMU 惯性传感器异常、RING 圆环超限。
 typedef enum {
     CAR_STOPPED, CAR_RUNNING, CAR_FAULT_IMAGE, CAR_FAULT_JUNCTION,
     CAR_FAULT_ENCODER, CAR_FAULT_STALL, CAR_FAULT_ESTOP,
-    CAR_FAULT_IMU, CAR_FAULT_RING
+    CAR_FAULT_IMU, CAR_FAULT_RING, CAR_FAULT_FINISH /* 黑带截断跑道 */
 } car_control_state;
+/* 纯视觉圆环：循迹 -> 等入口 C 离开 -> 等 C 再现 -> 请求出口直道 -> 沿出口中线 -> 等入口事件释放。 */
+typedef enum { CAR_RING_LINE, CAR_RING_LEAVE_C, CAR_RING_WAIT_C, CAR_RING_CENTER, CAR_RING_EXIT_LINE, CAR_RING_REARM } car_visual_ring_phase;
 typedef struct {
+    // state 为上述枚举；good/bad/junction_frames 为连续帧计数；seen_frame 表示收到过帧。
     uint8 state, good_frames, bad_frames, junction_frames, seen_frame;
+    // 最近一次已接收帧的采集完成时刻，单位 ms；超时判断使用无符号时间差。
     uint32 frame_ms;
+    // 起步加力窗口的截止时刻，ms；启动时写入 now+CAR_OPEN_PWM_KICK_MS，0 表示不在加力窗口。
+    uint32 kick_until_ms;
+    // 上电以来成功启动的次数。跑着跑着这个数自己在涨，说明 key3 被误触/抖动了（每次启动都会触发一次加力）。
+    uint16 start_cnt;
+    // 转向 PD 历史；每次新图像更新，首次输入不计算差分冲击。
     car_pid_pd steering;
+    // 左右轮各自的 PI 积分历史；纯视觉模式不使用速度反馈。
     car_pid_pi speed_pi_l, speed_pi_r;
+    // 图像规划的目标舵机脉宽，us；servo_us 是经过每拍限速后的实际命令。
     float steer_target;
-    /* plan/target: PWM duty in vision mode, encoder counts/10 ms in legacy mode.
-     * speed_l/r: measured counts only in legacy mode; unavailable in vision mode. */
+    uint8 visual_ring_phase, ring_c_clear, ring_c_seen, ring_exit_clear;
+    int8 ring_direction;                        // 入环侧供图像选路，保持期间不改变舵角
+    uint16 ring_hold_us;                        // 环内固定脉宽 CAR_RING_HOLD_US，保持至 C 再现
+    /* speed_plan 为图像给出的基础目标，speed_target 为逐拍平滑后的基础目标；
+     * target_l/r 为差速分配后的单轮目标。纯视觉单位是 PWM 数值，传统模式是计数/10 ms。
+     * speed_l/r 只在传统模式表示滤波后的编码器读数；纯视觉下置 0，不表示测得静止。 */
     float speed_plan, speed_target, target_l, target_r, speed_l, speed_r;
+    // stall_l/r_ms 为堵转累计时间；servo_us 为舵机微秒；pwm_l/r 为电机占空比数值。
     uint16 stall_l_ms, stall_r_ms, servo_us, pwm_l, pwm_r;
     car_ring ring;                          // 圆环模块独立状态，包含 IMU 时效及累计转角
 } car_control;
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     初始化一个控制器，默认停车、舵机中位
+// 参数说明     c：控制器地址
+// 返回参数     无
+//-------------------------------------------------------------------------------------------------------------------
 void car_control_init(car_control *c);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     更新新帧时间、连续计数及转向/速度计划
+// 参数说明     c：控制器；v：识别结果；capture_ms：采集完成时刻，ms
+// 返回参数     无
+//-------------------------------------------------------------------------------------------------------------------
 void car_control_vision(car_control *c, const car_image_info_struct *v, uint32 capture_ms);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     检查启动闸门后进入运行状态
+// 参数说明     c：控制器；now：当前 ms
+// 返回参数     1 = 成功；0 = 拒绝
+//-------------------------------------------------------------------------------------------------------------------
 uint8 car_control_start(car_control *c, uint32 now);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     设置停车原因并清除电机目标与 PID 历史
+// 参数说明     c：控制器；reason：停车/故障状态枚举
+// 返回参数     无
+//-------------------------------------------------------------------------------------------------------------------
 void car_control_stop(car_control *c, uint8 reason);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     以固定 10 ms 周期计算下一次输出
+// 参数说明     c：控制器；left/right：本周期编码器计数；now：当前 ms
+// 返回参数     无；纯视觉模式忽略 left/right
+//-------------------------------------------------------------------------------------------------------------------
 void car_control_tick(car_control *c, int32 left, int32 right, uint32 now);
-/* Legacy only: calibrated signed deg/s; ignored entirely in vision mode. */
+/* 仅传统模式接收 IMU；纯视觉模式不使用以下角速度接口。 */
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     接收校正后的车身角速度和有效性
+// 参数说明     c：控制器；yaw_dps：度/秒，右转为正；valid：有效标志；now：当前 ms
+// 返回参数     无
+//-------------------------------------------------------------------------------------------------------------------
 void car_control_motion(car_control *c, float yaw_dps, uint8 valid, uint32 now);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     查询圆环选支请求
+// 参数说明     c：控制器，只读
+// 返回参数     -1 左、+1 右、0 不指定、CAR_ROUTE_STRAIGHT 出口直道
+//-------------------------------------------------------------------------------------------------------------------
 int16 car_control_route(const car_control *c);
+//-------------------------------------------------------------------------------------------------------------------
+// 函数简介     读取状态的显示名称
+// 参数说明     state：控制状态枚举值
+// 返回参数     只读字符串
+//-------------------------------------------------------------------------------------------------------------------
 const char *car_control_state_name(uint8 state);
 #endif

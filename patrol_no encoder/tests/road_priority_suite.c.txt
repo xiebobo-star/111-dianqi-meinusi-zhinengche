@@ -1,0 +1,60 @@
+/* Exercise real image state and outputs; seeded IN/history replace earlier entry frames. */
+#include <assert.h>
+#include <stdio.h>
+#include "../user/car_image.c"
+#ifdef NDEBUG
+#error Assertions must remain enabled
+#endif
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+static car_image_info_struct v;
+
+static void clear(void) { memset(mt9v03x_image,50,sizeof(mt9v03x_image)); }
+static void bar(int y0,int y1,int l,int r)
+{
+    int y,x;
+    for(y=y0;y<=y1;y++) for(x=l;x<=r;x++) mt9v03x_image[y][x]=210;
+}
+static void reset(void) { clear(); car_image_init(); car_image_set_threshold(100); }
+static void frame(void) { car_image_process(&v); }
+static void geometry_cannot_move_into_black(void)
+{
+    int y,n,c;
+    reset();
+    for(y=0;y<120;y++) {
+        int x=40+4*((119-y)>20?20:(119-y));
+        bar(y,y,x,x+11); /* Connected, steep bend exceeds center smoothing rate. */
+    }
+    frame();assert(v.valid);
+    for(n=0;n<CAR_IMG_SCAN_ROWS;n++) {
+        int inside=0;
+        if(v.row_flag[n]!=CAR_ROW_FLAG_REAL) continue;
+        y=2*n+1;
+        assert(CAR_IMG_PIXEL_WHITE(mt9v03x_image[y][v.center[n]],v.threshold));
+        for(c=0;c<v.cand_cnt[n];c++)
+            if(v.left[n]>=v.cand_left[n][c] && v.right[n]<=v.cand_right[n][c] &&
+               v.center[n]>=v.cand_left[n][c] && v.center[n]<=v.cand_right[n][c]) inside=1;
+        assert(inside);
+    }
+    puts("PASS: continuous white road outranks center smoothing and boundary repair");
+}
+
+static void entry_only_has_no_exit_state(void)
+{
+    int i;
+    reset();
+    for(i=0;i<700;i++) {
+        clear(); bar(i%2?0:30,119,70,110); frame();
+        assert(v.valid && !v.ring_in && !v.ring_exit && !v.ring_aim);
+        assert(v.ring_entry_count==0 && !v.fork_state && !v.route_dir);
+    }
+    clear(); frame();
+    assert(!v.valid && !v.ring_in && !v.ring_exit);
+    puts("PASS: changing far road and 700 frames cannot trigger removed post-entry logic");
+}
+
+int main(void)
+{
+    geometry_cannot_move_into_black();
+    entry_only_has_no_exit_state();
+    return 0;
+}

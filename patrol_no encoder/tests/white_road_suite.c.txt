@@ -1,0 +1,357 @@
+/* Host regression for bright-road detection and single-road center tracking. */
+#include "car_image.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if CAR_IMG_MODE != CAR_IMG_MODE_SINGLE || CAR_IMG_LINE_DARK != 0
+#error This suite verifies the default bright-road single-line mode
+#endif
+
+#define CHECK(condition) do { if(!(condition)) { \
+    fprintf(stderr,"white road check failed at line %d: %s\n",__LINE__,#condition); \
+    exit(EXIT_FAILURE); \
+} } while(0)
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+static uint8 snapshot[MT9V03X_H][MT9V03X_W];
+static car_image_info_struct v, v_copy;
+
+static void fill_road(uint8 image[MT9V03X_H][MT9V03X_W],uint8 background,
+                      int left,int right,uint8 road_value)
+{
+    int x,y;
+    memset(image,background,MT9V03X_H*MT9V03X_W);
+    for(y=0;y<MT9V03X_H;y++)
+        for(x=left;x<=right;x++)
+            if(x>=0 && x<CAR_IMG_W) image[y][x]=road_value;
+}
+
+static void paint_row(uint8 image[MT9V03X_H][MT9V03X_W],int y,
+                      int left,int right,uint8 value)
+{
+    int x;
+    if(y<0 || y>=CAR_IMG_H) return;
+    for(x=left;x<=right;x++)
+        if(x>=0 && x<CAR_IMG_W) image[y][x]=value;
+}
+
+static void fixed_threshold(uint16 threshold)
+{
+    car_image_init();
+    car_image_set_threshold(threshold);
+}
+
+static void threshold_polarity_checks(void)
+{
+    /* 白部条件：TH < gray <= CAR_IMG_WHITE_MAX，即 118 阈值下 119..220 为亮部。 */
+    CHECK(CAR_IMG_PIXEL_WHITE(119,118));
+    CHECK(CAR_IMG_PIXEL_WHITE(220,118));
+    CHECK(!CAR_IMG_PIXEL_WHITE(118,118));
+    CHECK(CAR_IMG_PIXEL_IS_LINE(119,118));
+    CHECK(!CAR_IMG_PIXEL_IS_LINE(118,118));
+
+    fixed_threshold(118);
+    fill_road(mt9v03x_image,50,40,148,118);
+    car_image_process(&v);
+    CHECK(v.threshold==118 && !v.valid && v.valid_rows==0);
+
+    fill_road(mt9v03x_image,50,40,148,119);
+    car_image_process(&v);
+    CHECK(v.threshold==118 && v.valid && v.valid_rows==60);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==148);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==94 && v.width[CAR_IMG_ROW_NEAR]==109);
+    puts("white road: bright polarity and threshold equality PASS");
+}
+
+static void overbright_rejection_checks(void)
+{
+    int value,y;
+    for(value=CAR_IMG_WHITE_MAX;value<=255;value++) {
+        fixed_threshold(118);
+        fill_road(mt9v03x_image,50,40,148,(uint8)value);
+        car_image_process(&v);
+        CHECK(CAR_IMG_PIXEL_WHITE(value,118)==(value==CAR_IMG_WHITE_MAX));
+        CHECK(CAR_IMG_PIXEL_IS_LINE(value,118)==(value==CAR_IMG_WHITE_MAX));
+        CHECK(v.valid==(value==CAR_IMG_WHITE_MAX));
+        CHECK(v.valid_rows==((value==CAR_IMG_WHITE_MAX)?60:0));
+    }
+    /* A wider saturated patch must not displace the real road. */
+    car_image_init();
+    fill_road(mt9v03x_image,50,70,110,210);
+    for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,120,187,255);
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==70 && v.right[CAR_IMG_ROW_NEAR]==110);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==90);
+    printf("white road: %d accepted, above is dark, saturated distractor rejected PASS\n",
+           CAR_IMG_WHITE_MAX);
+}
+
+static void photo_and_center_checks(void)
+{
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,21,134,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60 && v.lost_rows==0 && v.confidence==100);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==21 && v.right[CAR_IMG_ROW_NEAR]==134);
+    CHECK(v.width[CAR_IMG_ROW_NEAR]==114 && v.center[CAR_IMG_ROW_NEAR]==77);
+    CHECK(v.err==-17 && v.err_norm==-180);
+
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,40,147,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.center[CAR_IMG_ROW_NEAR]==93);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==147);
+    CHECK(v.width[CAR_IMG_ROW_NEAR]==108 && v.err==-1 && v.err_norm==-10);
+    puts("white road: photo-like and centered road boundaries/midpoint PASS");
+}
+
+static void curved_road_direction_checks(void)
+{
+    int direction,y,x;
+    for(direction=-1;direction<=1;direction+=2)
+    {
+        fixed_threshold(100);
+        memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+        for(y=0;y<CAR_IMG_H;y++)
+        {
+            int center=94+direction*(8+(119-y)/12);
+            for(x=center-20;x<=center+20;x++)
+                if(x>=0 && x<CAR_IMG_W) mt9v03x_image[y][x]=210;
+        }
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.err*direction>0 && v.err_norm*direction>0);
+        CHECK(v.center[CAR_IMG_ROW_NEAR]*direction>CAR_IMG_CENTER*direction);
+        CHECK(v.center[CAR_IMG_ROW_FAR]*direction>CAR_IMG_CENTER*direction);
+        CHECK(v.width[CAR_IMG_ROW_NEAR]==41);
+    }
+    puts("white road: tapered curves tracked in both directions PASS");
+}
+
+static void road_width_and_blank_checks(void)
+{
+    int width;
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,9,178,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60 && v.width[CAR_IMG_ROW_NEAR]==170);
+
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,0,186,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60 && v.width[CAR_IMG_ROW_NEAR]==187);
+
+    fixed_threshold(100);
+    memset(mt9v03x_image,210,sizeof(mt9v03x_image));
+    car_image_process(&v);
+    CHECK(!v.valid && v.valid_rows==0 && v.lost_rows==60);
+
+    fixed_threshold(100);
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    car_image_process(&v);
+    CHECK(!v.valid && v.valid_rows==0 && v.lost_rows==60);
+
+    for(width=CAR_IMG_SEG_MIN_LEN;width<CAR_IMG_ROAD_MIN_LEN;width++)
+    {
+        fixed_threshold(100);
+        fill_road(mt9v03x_image,50,94-width/2,94-width/2+width-1,210);
+        car_image_process(&v);
+        CHECK(!v.valid && v.valid_rows==0 && v.lost_rows==60);
+    }
+    puts("white road: accepted width limits, full-frame rejection and blanks PASS");
+}
+
+static void candidate_filter_and_jump_checks(void)
+{
+    int y;
+    fixed_threshold(100);
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    paint_row(mt9v03x_image,119,74,114,210);       /* Prior road center 94. */
+    paint_row(mt9v03x_image,117,91,98,210);        /* Narrow distractor at 94. */
+    paint_row(mt9v03x_image,117,100,140,210);      /* Eligible road center 120. */
+    car_image_process(&v);
+    CHECK(v.center[59]==94 && v.width[59]==41);
+    CHECK(v.center[58]==120 && v.left[58]==100 && v.right[58]==140);
+    CHECK(v.width[58]==41 && v.row_flag[58]==CAR_ROW_FLAG_REAL);
+
+    fixed_threshold(100);
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    paint_row(mt9v03x_image,119,74,114,210);
+    paint_row(mt9v03x_image,117,130,170,210);      /* Jump 56 pixels: reject. */
+    car_image_process(&v);
+    CHECK(v.row_flag[59]==CAR_ROW_FLAG_REAL && v.center[59]==94);
+    CHECK(v.row_flag[58]==CAR_ROW_FLAG_LOST && v.center[58]==94);
+    CHECK(v.valid_rows==1 && !v.valid);
+
+    fixed_threshold(100);
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) {
+        paint_row(mt9v03x_image,y,20,39,210);
+        paint_row(mt9v03x_image,y,70,110,210);
+        paint_row(mt9v03x_image,y,140,159,210);
+    }
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==70 && v.right[CAR_IMG_ROW_NEAR]==110);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==90);
+    puts("white road: filter-before-selection and disconnected jump rejection PASS");
+}
+
+static void snapshot_and_stress_checks(void)
+{
+    unsigned frame,i,n;
+    uint32 rng=0x12345678u;
+    fill_road(snapshot,50,21,134,210);
+    memcpy(mt9v03x_image,snapshot,sizeof(snapshot));
+    fixed_threshold(100);
+    car_image_process_gray(snapshot[0],&v);
+    CHECK(!memcmp(snapshot,mt9v03x_image,sizeof(snapshot)));
+    /* 岔口/环岛阶段是合法的跨帧状态：重置后再处理同一帧，结果才应完全一致。 */
+    fixed_threshold(100);
+    car_image_process(&v_copy);
+    CHECK(!memcmp(&v,&v_copy,sizeof(v)));
+
+    for(frame=0;frame<2000;frame++)
+    {
+        if(frame%29==0) car_image_init();
+        if(frame%7==0) car_image_set_threshold((uint16)(frame%256));
+        if(frame%11==0) car_image_set_threshold(0);
+        for(i=0;i<sizeof(mt9v03x_image);i++)
+        {
+            rng=rng*1664525u+1013904223u;
+            ((uint8 *)mt9v03x_image)[i]=(uint8)(rng>>24);
+        }
+        car_image_process(&v);
+        CHECK(v.valid_rows+v.lost_rows==CAR_IMG_SCAN_ROWS);
+        CHECK(v.valid==(v.valid_rows>=CAR_IMG_VALID_MIN_ROWS));
+        CHECK(v.err_norm>=-1000 && v.err_norm<=1000);
+        for(n=0;n<CAR_IMG_SCAN_ROWS;n++)
+            CHECK(v.left[n]<CAR_IMG_W && v.right[n]<CAR_IMG_W &&
+                  v.center[n]<CAR_IMG_W && v.row_flag[n]<=CAR_ROW_FLAG_FIX);
+    }
+    puts("white road: stable snapshot and randomized bounded processing PASS");
+}
+
+static void binary_preview_checks(void)
+{
+    unsigned i;
+    fixed_threshold(118);
+    fill_road(snapshot,50,21,134,210);
+    car_image_process_gray(snapshot[0],&v);
+    v_copy=v;
+    memcpy(mt9v03x_image,snapshot,sizeof(snapshot));
+    car_image_binary_preview(snapshot[0],118);
+    CHECK(!memcmp(&v,&v_copy,sizeof(v)));
+    CHECK(mt9v03x_image[0][0]==50 && mt9v03x_image[0][21]==210);
+    CHECK(snapshot[0][0]==0 && snapshot[0][21]==255);
+
+    for(i=0;i<sizeof(snapshot);i++) ((uint8 *)snapshot)[i]=(uint8)(i%256);
+    car_image_binary_preview(snapshot[0],118);
+    for(i=0;i<sizeof(snapshot);i++)
+        CHECK(((uint8 *)snapshot)[i]==((i%256>118 && i%256<=CAR_IMG_WHITE_MAX)?255:0));
+    CHECK(!memcmp(&v,&v_copy,sizeof(v)));
+    puts("white road: binary preview exact threshold partition and stable metadata PASS");
+}
+
+static void seam_and_candidate_capacity_checks(void)
+{
+    int seam,y,k;
+    for(seam=1;seam<=CAR_IMG_ROAD_GAP_MAX;seam++)
+    {
+        fixed_threshold(100);
+        fill_road(mt9v03x_image,50,40,147,210);
+        for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,93,93+seam-1,50);
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==147);
+        CHECK(v.center[CAR_IMG_ROW_NEAR]==93 && v.width[CAR_IMG_ROW_NEAR]==108);
+    }
+
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,40,147,210);
+    for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,93,95,50);
+    car_image_process(&v);
+    CHECK(v.valid && v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==92);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==66 && v.width[CAR_IMG_ROW_NEAR]==53);
+
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,40,120,210);
+    for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,122,129,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==120);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==80 && v.width[CAR_IMG_ROW_NEAR]==81);
+
+    fixed_threshold(100);
+    fill_road(mt9v03x_image,50,90,150,210);
+    for(y=0;y<CAR_IMG_H;y++)
+        for(k=0;k<8;k++) paint_row(mt9v03x_image,y,k*10,k*10+3,210);
+    car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60);
+    CHECK(v.left[CAR_IMG_ROW_NEAR]==90 && v.right[CAR_IMG_ROW_NEAR]==150);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==120 && v.width[CAR_IMG_ROW_NEAR]==61);
+    puts("white road: thin internal seams, reflection rejection and candidate capacity PASS");
+}
+
+static void cumulative_dark_gap_checks(void)
+{
+    int y,level;
+    for(level=0;level<2;level++) {
+        uint8 dark=(uint8)(level?255:50);
+        /* 一个暗像素仍在 CAR_IMG_ROAD_GAP_MAX(=1) 的累计允许量内，白路保持连续。 */
+        fixed_threshold(100);
+        fill_road(mt9v03x_image,50,40,120,210);
+        for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,60,60,dark);
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==120);
+
+        /* 第二个暗像素超出累计允许量，白路断开，首行取最长的一段 40..80。 */
+        for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,81,81,dark);
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==80);
+
+        /* 再加第三个暗像素仍保持断开，不会重新粘回一整条路。 */
+        for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,102,102,dark);
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==40 && v.right[CAR_IMG_ROW_NEAR]==80);
+
+        /* Two separate two-pixel seams must not both be bridged. */
+        fixed_threshold(100);
+        fill_road(mt9v03x_image,50,40,120,210);
+        for(y=0;y<CAR_IMG_H;y++) {
+            paint_row(mt9v03x_image,y,60,61,dark);
+            paint_row(mt9v03x_image,y,82,83,dark);
+        }
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==84 && v.right[CAR_IMG_ROW_NEAR]==120);
+
+        /* A large dark block separates two independent candidates. */
+        fixed_threshold(100);
+        fill_road(mt9v03x_image,50,40,120,210);
+        for(y=0;y<CAR_IMG_H;y++) paint_row(mt9v03x_image,y,60,80,dark);
+        car_image_process(&v);
+        CHECK(v.valid && v.valid_rows==60);
+        CHECK(v.left[CAR_IMG_ROW_NEAR]==81 && v.right[CAR_IMG_ROW_NEAR]==120);
+    }
+    puts("white road: one seam bridged, cumulative gaps and dark blocks split PASS");
+}
+
+int main(void)
+{
+    threshold_polarity_checks();
+    overbright_rejection_checks();
+    photo_and_center_checks();
+    curved_road_direction_checks();
+    road_width_and_blank_checks();
+    candidate_filter_and_jump_checks();
+    snapshot_and_stress_checks();
+    binary_preview_checks();
+    seam_and_candidate_capacity_checks();
+    cumulative_dark_gap_checks();
+    return 0;
+}

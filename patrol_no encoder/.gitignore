@@ -1,0 +1,26 @@
+# ADS build outputs and local IDE state
+Debug/
+Release/
+.metadata/
+.idea/
+*.o
+*.elf
+*.hex
+*.map
+*.zip
+*.exe
+*.obj
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local agent configuration and credentials
+.codex/
+.agents/
+.aws/
+.env
+.env.*
+!.env.example

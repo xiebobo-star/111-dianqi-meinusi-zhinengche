@@ -1,0 +1,78 @@
+/* 交叉验证：把**真的** car_skeleton.c 跑在实拍帧上，和 tools/skel_analyze.py 的移植逐像素对数。
+ *
+ * 为什么要有这个：骨架在车上是 126×80 缩图 + 1 像素紫线，十字/岔口到底烧成什么样看不清；
+ * tools/skel_analyze.py 把它搬到 PC 端出彩图，但「移植和固件是不是同一套」必须能证明，
+ * 否则分析出来的结论只是另一个算法的结论。这里直接把固件源码编进宿主机程序，输出
+ * 骨架掩码 + row_center + 三条采样行 + err_norm，Python 侧算完按字节比较。
+ *
+ * 编译（本机用 Python 里的 zig cc；工程外目录，别污染 ADS 工程）：
+ *   "C:\Program Files\Python312\python.exe" -m ziglang cc -std=c99 -w -Itests -Iuser ^
+ *        user\car_skeleton.c -x c tests\skel_xcheck.c.txt -o <工程外>\xcheck.exe
+ *   （.txt 后缀要配 `-x c`，和 tests\run_*_tests.py 里的写法一致）
+ *
+ * 用法：
+ *   xcheck.exe frames.bin N out.bin th0 th1 ... thN-1
+ *     frames.bin   N 帧 188×120 原始灰度（从 recordings\...\gray.bin 按 raw_off 拼平，二值化之前）
+ *     th*          每帧 car_image 给的阈值（frames.csv 的 th 列）
+ *   out.bin        每帧 10 字节头 + 120 字节 row_center + 1 字节 fork_rows + 120 字节 alt_center
+ *                  + 188×120 字节骨架掩码
+ *                  头 = px(u16) rounds(u8) th_used(u16) near(u8) mid(u8) far(u8) err_norm(i16)
+ *
+ * 2026-11-25 实测：实拍视觉参考 里十字环 3 个场景 × 4 帧 = 12 帧，骨架掩码 / row_center /
+ * 三条采样行 / err_norm 与 tools/skel_analyze.py **逐字节一致**。
+ */
+#include "car_skeleton.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+int main(int argc, char **argv)
+{
+    static uint8 img[MT9V03X_H][MT9V03X_W];
+    FILE *f, *out;
+    int n, i, y, x;
+
+    if(argc < 5) { return 2; }
+    n = atoi(argv[2]);
+    f = fopen(argv[1], "rb");
+    out = fopen(argv[3], "wb");
+    if(!f || !out) { return 3; }
+
+    for(i = 0; i < n; i ++)
+    {
+        uint16 th;
+        const uint8 *mask;
+
+        if(fread(img, 1, sizeof(img), f) != sizeof(img)) { return 4; }
+        th = (uint16)atoi(argv[4 + i]);
+
+        car_skeleton_init();
+        if(!car_skeleton_request(img[0], th)) { return 5; }     /* CPU0：投递一帧 */
+        car_skeleton_worker();                                  /* CPU1：烧一帧并发布 */
+
+        fwrite(&car_skel_view.px, 2, 1, out);
+        fwrite(&car_skel_view.rounds, 1, 1, out);
+        fwrite(&car_skel_view.th_used, 2, 1, out);
+        fwrite(&car_skel_view.near_center, 1, 1, out);
+        fwrite(&car_skel_view.mid_center, 1, 1, out);
+        fwrite(&car_skel_view.far_center, 1, 1, out);
+        fwrite(&car_skel_view.err_norm, 2, 1, out);
+        fwrite(car_skel_view.row_center, 1, CAR_SKEL_ROWS, out);
+        fwrite(&car_skel_view.fork_rows, 1, 1, out);        /* 多股行数：十字/环岛 */
+        fwrite(car_skel_view.alt_center, 1, CAR_SKEL_ROWS, out);
+
+        mask = car_skeleton_mask();
+        for(y = 0; y < CAR_SKEL_ROWS; y ++)
+        {
+            for(x = 0; x < CAR_IMG_W; x ++)
+            {
+                fputc(CAR_SKEL_AT(mask, y, x) ? 1 : 0, out);
+            }
+        }
+    }
+    fclose(f);
+    fclose(out);
+    printf("done: %d frames\n", n);
+    return 0;
+}

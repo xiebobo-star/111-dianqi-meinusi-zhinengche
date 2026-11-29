@@ -1,0 +1,40 @@
+{
+  "source": "十字环识别模块_v1/十字环识别模块",
+  "source_sha256": {
+    "user/car_image.c": "d87e312f12229804c71dc039df72feb2774ac63eb1f97a37fcde18f481be022d",
+    "user/car_image.h": "1254e5e623dc3f318fe777af8255f4472921f907efbca284a449b5b8d668f653"
+  },
+  "columns": "frame threshold white_pct err err_norm err_near err_mid err_far bend_norm valid valid_rows lost_rows confidence fork island ring_zone ring_in ring_aim ring_abc ring_road_ready near_center far_center row_hash",
+  "sequences": [
+    {
+      "path": "recordings/出十字前参考画面/snap_01/gray.bin",
+      "sha256": "ee51d59e0f39e7eeaf88a4dd3b8c9b31f0db2cd13bed9bd79034723a24bd6a27",
+      "expected": [
+        "0 43 70 -18 -191 -11 13 -40 819 1 56 4 93 1 0 0 0 0 0 1 83 54 34769f8f",
+        "1 42 69 -26 -276 -14 13 -56 1000 1 53 7 88 1 0 0 0 0 0 1 80 38 052d5f7b",
+        "2 42 70 -21 -223 -16 13 -44 914 1 56 4 93 1 0 0 0 0 0 1 78 50 8a142b2c",
+        "3 41 70 -20 -212 -16 13 -43 904 1 56 4 93 1 0 0 0 0 0 1 78 51 da0c3c6e"
+      ]
+    },
+    {
+      "path": "recordings/出十字前参考画面/snap_02/gray.bin",
+      "sha256": "90942a5c3b80b89df21210f47677d1483d0433a08eabb4b484ff09a3a66ec0c5",
+      "expected": [
+        "0 40 68 -22 -234 -2 -1 -44 468 1 56 4 93 1 0 0 0 0 0 1 92 50 444311bf",
+        "1 40 69 -24 -255 -2 -1 -47 500 1 56 4 93 1 0 0 0 0 0 1 92 47 34f093f1",
+        "2 40 68 -12 -127 5 -1 -27 340 1 52 8 86 1 0 0 0 0 0 1 99 67 64fd1a76",
+        "3 40 69 -25 -265 -2 -1 -49 521 1 56 4 93 1 0 0 0 0 0 1 92 45 793c420b"
+      ]
+    },
+    {
+      "path": "recordings/出十字前参考画面/snap_03/gray.bin",
+      "sha256": "96884ff0e0d818c28214d6a482851c648bfe03a8737a7cb889481f61e258167a",
+      "expected": [
+        "0 41 70 18 191 -19 14 37 595 1 59 1 98 1 0 0 0 0 0 1 75 131 47b3235e",
+        "1 40 70 17 180 -19 14 34 563 1 59 1 98 1 0 0 0 0 0 1 75 128 17e4d060",
+        "2 40 71 16 170 -26 14 34 638 1 59 1 98 1 0 0 0 0 0 1 68 128 92c43e15",
+        "3 39 70 16 170 -26 14 34 638 1 59 1 98 1 0 0 0 0 0 1 68 128 a13daa2e"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "tool": "serial_gray_viewer.py / gray_record.py",
+  "rec_version": 1,
+  "status": "closed",
+  "kind": "snapshot",
+  "label": "拍照",
+  "started": "2026-11-27T20:09:50.578+08:00",
+  "ended": "2026-11-27T20:09:50.596+08:00",
+  "elapsed_s": 0.018,
+  "host": "WIN-40SH5DF8T5C",
+  "os": "Windows 11",
+  "python": "3.12.9",
+  "serial": {
+    "device": "COM10",
+    "baud": 460800,
+    "bytesize": 8,
+    "parity": "N",
+    "stopbits": 1,
+    "backend": "win32",
+    "description": "Infineon DAS JDS COM  (COM10)",
+    "hwid": "FTDIBUS\\COMPORT&VID_058B&PID_0043",
+    "kind": "DAP 口"
+  },
+  "frame": {
+    "width": 188,
+    "height": 120,
+    "pixel_format": "gray8",
+    "wire_format": "A5 5A | ver(=1) | w | h | seq16le | len16le(=w*h) | th | payload | sum16le",
+    "row_order": "行优先，第 0 行 = 画面最远处，最后一行 = 车头前"
+  },
+  "recording": {
+    "dir": "D:\\Infineon\\2026-race-team-13\\firmware\\patrol_no_encoder\\recordings\\拍照_2026-11-27_20-08-44_COM10_460800\\snap_03",
+    "raw": "gray.bin",
+    "index": "frames.csv",
+    "png": "png/",
+    "png_every": 1,
+    "png_enabled": true
+  },
+  "snapshot": {
+    "key": "space",
+    "at_seq": 163,
+    "at_time": "2026-11-27T20:09:50.578+08:00",
+    "frames_saved": 4,
+    "pre_roll": 3,
+    "current_frame_row": 3,
+    "note": "按 space 时屏幕上的是最后一帧；前面 3 帧是它之前的画面"
+  },
+  "pre_roll": 3,
+  "totals": {
+    "frames": 4,
+    "png": 4,
+    "raw_bytes": 90240,
+    "write_errors": 0,
+    "queue_drops": 0,
+    "raw_mb": 0.086,
+    "lost_frames": 0,
+    "bad_checksum": 0,
+    "bad_header": 0,
+    "garbage_bytes": 7792,
+    "first_seq": 35,
+    "last_seq": 163,
+    "frames_received": 129
+  }
+}

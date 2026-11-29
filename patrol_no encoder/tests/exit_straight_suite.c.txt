@@ -1,0 +1,87 @@
+/* Pixels -> straight exit selection -> control -> PIT; no motor/servo hardware. */
+#include "car_control.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef NDEBUG
+#error Assertions required
+#endif
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+static void pixels(int mirror,int split,int seam)
+{
+    int x,y;
+    memset(mt9v03x_image,50,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) for(x=0;x<CAR_IMG_W;x++) {
+        int ring=88-(82-y)*2/3;
+        int white=split ? (y>=82 ? x>=70 && x<=130 :
+                  (x>=104 && x<=124) || (x>=ring-10 && x<=ring+10)) : x>=104 && x<=124;
+        if(white) mt9v03x_image[y][mirror ? CAR_IMG_W-1-x : x]=CAR_IMG_WHITE_MAX;
+    }
+    if(seam) memset(mt9v03x_image[80],50,CAR_IMG_W);
+}
+static car_image_info_struct process(int mirror,int split,int seam,int route)
+{
+    car_image_info_struct v;
+    pixels(mirror,split,seam);car_image_set_route((int16)route);
+    car_image_process_gray(&mt9v03x_image[0][0],&v);
+    return v;
+}
+int main(void)
+{
+    int mirror,i,n,k,inside;
+    for(mirror=0;mirror<2;mirror++) {
+        car_image_info_struct v;
+        car_control c;
+        uint32 now=0;
+        int expected=mirror ? CAR_IMG_W-1-114 : 114;
+        car_image_init();car_image_set_threshold(100);
+        v=process(mirror,1,0,CAR_ROUTE_STRAIGHT);
+        assert(v.valid && v.ring_road_ready && v.route_dir==CAR_ROUTE_STRAIGHT);
+        assert(abs((int)v.center[CAR_IMG_ROW_MID]-expected)<=2);
+        assert(v.fork); /* The ring initially lies closer to the near-road axis. */
+        for(n=0;n<CAR_IMG_SCAN_ROWS;n++) if(v.row_flag[n]==CAR_ROW_FLAG_REAL) {
+            inside=0;
+            for(k=0;k<v.cand_cnt[n];k++)
+                if(v.center[n]>=v.cand_left[n][k] && v.center[n]<=v.cand_right[n][k]) inside=1;
+            assert(inside);
+        }
+        v=process(mirror,1,1,CAR_ROUTE_STRAIGHT);
+        assert(v.row_flag[CAR_IMG_ROW_MID]==CAR_ROW_FLAG_LOST && !v.cand_cnt[CAR_IMG_ROW_MID]);
+        car_control_init(&c);
+        for(i=0;i<3;i++) {v=process(mirror,1,0,0);now+=25;car_control_vision(&c,&v,now);}
+        assert(car_control_start(&c,now));
+        c.visual_ring_phase=CAR_RING_WAIT_C;c.ring_direction=mirror?1:-1;c.ring_hold_us=CAR_RING_HOLD_US;
+        for(i=0;i<CAR_RING_C_CONFIRM_FRAMES;i++) {
+            v=process(mirror,1,0,car_control_route(&c));v.ring_abc=4;
+            now+=25;car_control_vision(&c,&v,now);car_control_tick(&c,0,0,now);
+        }
+        assert(c.visual_ring_phase==CAR_RING_CENTER && car_control_route(&c)==CAR_ROUTE_STRAIGHT);
+        for(i=0;i<20;i++) {
+            uint16 before=c.servo_us;
+            v=process(mirror,1,0,car_control_route(&c));v.ring_abc=0;
+            v.ring_in=1;v.ring_aim=(uint8)(mirror?145:40); /* New IN must not retake steering. */
+            now+=25;car_control_vision(&c,&v,now);car_control_tick(&c,0,0,now);
+            assert(c.visual_ring_phase==CAR_RING_EXIT_LINE && car_control_route(&c)==CAR_ROUTE_STRAIGHT);
+            assert(c.speed_plan>0 && c.pwm_l<=CAR_OPEN_PWM_LIMIT && c.pwm_r<=CAR_OPEN_PWM_LIMIT);
+            assert(abs((int)c.servo_us-(int)before)<=CAR_SERVO_SLEW_US);
+        }
+        assert(((int)c.servo_us-CAR_SERVO_MID_US)*CAR_SERVO_SIGN*(mirror?-1:1)>0);
+        /* A frame that lacks both local real windows must not steer from history. */
+        for(n=CAR_IMG_ROW_MID-2;n<=CAR_IMG_ROW_MID+2;n++) v.row_flag[n]=CAR_ROW_FLAG_LOST;
+        now+=25;car_control_vision(&c,&v,now);
+        assert(c.visual_ring_phase==CAR_RING_EXIT_LINE && !c.speed_plan && !c.ring_exit_clear);
+        /* Single stable exit lane releases the route; its offset still requires steering. */
+        for(i=0;i<CAR_RING_EXIT_STABLE_FRAMES;i++) {
+            v=process(mirror,0,0,car_control_route(&c));v.ring_abc=0;
+            now+=25;car_control_vision(&c,&v,now);car_control_tick(&c,0,0,now);
+        }
+        assert(c.visual_ring_phase==CAR_RING_REARM && !car_control_route(&c));
+        assert(c.steer_target!=CAR_SERVO_MID_US);
+        car_control_stop(&c,CAR_FAULT_ESTOP);
+        assert(!c.pwm_l && !c.pwm_r && !c.ring_exit_clear && !car_control_route(&c));
+    }
+    puts("PASS: left/right straight exit beats curving ring, remains on connected white road, follows centerline and releases after stability");
+    return 0;
+}

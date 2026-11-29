@@ -1,0 +1,206 @@
+/* Host regression: entry takes the curvier branch (the ring), exit takes the gentler one. */
+#include "car_image.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !CAR_FORK_ENABLE
+#error This suite verifies branch selection enabled
+#endif
+#if CAR_FORK_FORCE_TRACK != 0
+#error A forced track defeats the rule under test
+#endif
+#if !CAR_FORK_ENTRY_CURVIER
+#error This suite assumes the ring is the curvier branch at the entrance
+#endif
+
+#define CHECK(condition) do { if(!(condition)) { \
+    fprintf(stderr,"fork check failed at line %d: %s\n",__LINE__,#condition); \
+    exit(EXIT_FAILURE); \
+} } while(0)
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+static car_image_info_struct v;
+
+static void bg(void) { memset(mt9v03x_image,50,sizeof(mt9v03x_image)); }
+static void scene_reset(void) { bg(); car_image_init(); car_image_set_threshold(100); }
+
+static void bar(int y0,int y1,int c,int w)
+{
+    int y,x;
+    for(y=y0;y<=y1;y++) {
+        if(y<0 || y>=CAR_IMG_H) continue;
+        for(x=c-w/2;x<=c+w/2;x++) if(x>=0 && x<CAR_IMG_W) mt9v03x_image[y][x]=210;
+    }
+}
+static void sweep(int y0,int y1,int c0,int c1,int w)
+{
+    int y,c; int span=(y1>y0)?(y1-y0):1;
+    for(y=y0;y<=y1;y++) { c=c0+(c1-c0)*(y-y0)/span; bar(y,y,c,w); }
+}
+static void push(unsigned frames) { unsigned i; for(i=0;i<frames;i++) car_image_process(&v); }
+
+/* 入口场景：车底下一条 50 px 宽的直路 + 上方从岔口长出来的弯支路 */
+static void entry_scene(void)
+{
+    bg();
+    bar(0,CAR_IMG_H-1,60,50);
+    sweep(0,40,20,150,26);
+}
+/* 环内场景：只有一条一路左偏的弯道 */
+static void ring_scene(void)
+{
+    bg();
+    sweep(0,CAR_IMG_H-1,150,40,30);
+}
+/* 出口场景：弯道 + 上方一条几乎笔直的出口支路 */
+static void exit_scene(void)
+{
+    bg();
+    sweep(0,CAR_IMG_H-1,150,40,30);
+    bar(0,40,30,24);
+}
+
+static void single_road_has_no_branch(void)
+{
+    scene_reset();
+    bar(0,CAR_IMG_H-1,94,80);
+    push(3);
+    CHECK(v.valid && v.fork==0 && v.route_dir==0 && v.fork_state==0);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==94);
+    puts("fork: straight road, no branch PASS");
+}
+
+static void split_road_is_not_a_fork(void)
+{
+    scene_reset();
+    bar(0,CAR_IMG_H-1,66,53);
+    bar(0,CAR_IMG_H-1,121,52);
+    push(3);
+    CHECK(v.valid && v.fork==0 && v.route_dir==0);
+    CHECK(v.center[CAR_IMG_ROW_NEAR]==66);
+    puts("fork: road split by a seam stays one road PASS");
+}
+
+static void entrance_takes_the_curvier_branch(void)
+{
+    scene_reset();
+    entry_scene();
+    push(1);
+    CHECK(v.fork==1);
+    CHECK(v.route_dir!=0);                          /* 切进环岛支路 */
+    CHECK(v.fork_state==1);                         /* 已判定进环 */
+    puts("fork: entrance takes the curvier (ring) branch PASS");
+}
+
+static void straight_branch_at_entrance_is_ignored(void)
+{
+    scene_reset();
+    /* 支路是从左往右扫过的弯道但主路本身更弯时，不应在入口乱切：这里用"支路比主路直"的场景 */
+    sweep(0,CAR_IMG_H-1,150,40,30);                 /* 主路：弯 */
+    bar(0,40,30,24);                                /* 支路：直 */
+    push(1);
+    CHECK(v.fork==1);
+    CHECK(v.route_dir==0);                          /* 没进环（还没判断成入口） */
+    CHECK(v.fork_state==0);
+    puts("fork: straight branch is not taken before the ring is entered PASS");
+}
+
+static void exit_after_ring_takes_the_gentler_branch(void)
+{
+    scene_reset();
+    entry_scene(); push(1);                         /* 入环 */
+    CHECK(v.fork_state==1);
+    ring_scene(); push(CAR_RING_MIN_ON_FRAMES);     /* 环上待够帧数 */
+    exit_scene();
+    push(1);
+    CHECK(v.fork==1);
+    CHECK(v.route_dir==-1);                         /* 出口在左侧，切出去 */
+    CHECK(v.fork_state==0);                         /* 出环后状态复位 */
+    CHECK(v.center[CAR_IMG_ROW_FAR]==30);           /* 远端已经走上出口支路 */
+    puts("fork: exit takes the gentler branch and re-arms PASS");
+}
+
+static void exit_is_not_allowed_too_early(void)
+{
+    scene_reset();
+    entry_scene(); push(1);
+    exit_scene();                                   /* 刚进环就遇到岔口 */
+    push(1);
+    CHECK(v.fork==1);
+    CHECK(v.route_dir==0);                          /* 还不到出口，继续绕 */
+    CHECK(v.fork_state==1);
+    puts("fork: no exit before CAR_RING_MIN_ON_FRAMES PASS");
+}
+
+static void second_lap_can_enter_again(void)
+{
+    scene_reset();
+    entry_scene(); push(1);
+    ring_scene(); push(CAR_RING_MIN_ON_FRAMES);
+    exit_scene(); push(1);
+    CHECK(v.fork_state==0);
+    entry_scene();                                  /* 第二圈的入口岔口 */
+    push(1);
+    CHECK(v.route_dir!=0 && v.fork_state==1);       /* 还能再进环 */
+    puts("fork: ring state re-arms so the next lap enters again PASS");
+}
+
+static void lamp_wash_keeps_the_branch_visible(void)
+{
+    int y,x;
+    scene_reset();
+    /* 模拟实测照片里的情况：灯把左侧一大片地面照到 165，白路 210，背景 40。
+     * 大津法在这类画面上会把阈值算到 30，于是 165 的地面也被判成白路，
+     * 两条路糊成一块、屏幕上根本看不到左侧支路。阈值闸门必须把这个救回来。 */
+    memset(mt9v03x_image,40,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) for(x=0;x<90;x++) mt9v03x_image[y][x]=165;
+    sweep(60,CAR_IMG_H-1,90,90,60);            /* 主路 */
+    sweep(0,60,30,90,26);                      /* 左侧支路（应该被看到） */
+    sweep(0,60,150,90,26);                     /* 右侧支路 */
+    car_image_init();                          /* 清掉历史阈值，回到自动阈值 */
+    car_image_set_threshold(0);
+    push(3);
+    CHECK(v.white_pct<=CAR_IMG_WHITE_RATIO_MAX);
+    CHECK(v.threshold>140);                    /* 阈值被抬离了 30 那个崩溃值 */
+    CHECK(v.fork==1);                          /* 岔口仍然看得见 */
+    {
+        int n,got2=0;
+        for(n=0;n<CAR_IMG_SCAN_ROWS;n++) if(v.cand_cnt[n]>=2) got2++;
+        CHECK(got2>=CAR_FORK_MIN_ROWS);
+    }
+    puts("fork: lamp-washed scene keeps a usable threshold and both branches PASS");
+}
+
+static void candidates_are_exposed_for_display(void)
+{
+    int n;
+    scene_reset();
+    entry_scene();
+    push(1);
+    {   /* 岔口那几行必须能同时看到两个候选段，屏上的红点就靠这些数据 */
+        int got2=0;
+        for(n=0;n<CAR_IMG_SCAN_ROWS;n++) if(v.cand_cnt[n]>=2) got2++;
+        CHECK(got2>=CAR_FORK_MIN_ROWS);
+    }
+    for(n=0;n<CAR_IMG_SCAN_ROWS;n++) {
+        CHECK(v.cand_cnt[n]<=CAR_FORK_CAND_MAX);
+        if(v.cand_cnt[n]) CHECK(v.cand_left[n][0]<v.cand_right[n][0] && v.cand_right[n][0]<CAR_IMG_W);
+    }
+    puts("fork: per-row candidates exposed for the red overlay PASS");
+}
+
+int main(void)
+{
+    single_road_has_no_branch();
+    split_road_is_not_a_fork();
+    entrance_takes_the_curvier_branch();
+    straight_branch_at_entrance_is_ignored();
+    exit_after_ring_takes_the_gentler_branch();
+    exit_is_not_allowed_too_early();
+    second_lap_can_enter_again();
+    candidates_are_exposed_for_display();
+    lamp_wash_keeps_the_branch_visible();
+    puts("fork suite: all checks passed");
+    return 0;
+}

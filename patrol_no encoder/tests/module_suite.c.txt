@@ -22,18 +22,43 @@ static void test_turn(void)
     assert(left==right && left==CAR_SPEED_STRAIGHT);
     for(direction=-1;direction<=1;direction+=2) {
         car_pid_pd_reset(&pd);
-        v.err_norm=(int16)(direction*800); v.bend_norm=500;
+        v.err_norm=(int16)(direction*800); v.bend_norm=(int16)CAR_TURN_BEND_FULL;
         out=car_turn_plan(&pd,&v,20);
-        assert((out.steer_us-CAR_SERVO_MID_US)*direction>0);
+        /* 舵机映射方向由 CAR_SERVO_SIGN 决定（2026-11-15 反转过），断言必须带上它。 */
+        assert((out.steer_us-CAR_SERVO_MID_US)*direction*CAR_SERVO_SIGN>0);
+#if CAR_TURN_SPEED_PLAN
         assert(out.speed==CAR_SPEED_BEND);
+#else
+        assert(out.speed==CAR_SPEED_STRAIGHT);   /* 中途加速已删除：恒定速度 */
+#endif
         car_turn_wheel_targets((uint16)out.steer_us,out.speed,&left,&right);
         assert((left-right)*direction>0);
         assert(fabsf((left+right)/2-out.speed)<0.0001f);
     }
+#if CAR_TURN_SPEED_PLAN && CAR_TURN_SPEED_BEND_ONLY
+    /* 新规则：减速只看几何弯曲程度，与打舵方向/瞬时偏差无关。 */
+    v.bend_norm=(int16)(CAR_TURN_BEND_FULL/2);
+    v.err_norm=800;  out=car_turn_plan(&pd,&v,20);
+    assert(out.speed>CAR_SPEED_BEND && out.speed<CAR_SPEED_STRAIGHT);
+    {
+        float half=out.speed;
+        v.err_norm=-800; out=car_turn_plan(&pd,&v,20);
+        assert(fabsf(out.speed-half)<0.0001f);      /* 左右弯目标车速相同 */
+    }
+    v.err_norm=0; v.bend_norm=0;
+#endif
     v.err_norm=0; v.bend_norm=0; v.confidence=64;
+#if CAR_TURN_SPEED_PLAN
     out=car_turn_plan(&pd,&v,20); assert(out.speed==CAR_SPEED_CAUTIOUS);
+#else
+    out=car_turn_plan(&pd,&v,20); assert(out.speed==CAR_SPEED_STRAIGHT);
+#endif
     v.confidence=100; v.far_rows=2;
+#if CAR_TURN_SPEED_PLAN
     out=car_turn_plan(&pd,&v,20); assert(out.speed==CAR_SPEED_CAUTIOUS);
+#else
+    out=car_turn_plan(&pd,&v,20); assert(out.speed==CAR_SPEED_STRAIGHT);
+#endif
 }
 
 static void test_ring(void)

@@ -1,0 +1,40 @@
+/* Shared replay driver: compile against either supplied v1 or integrated image source. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "car_image.h"
+#ifdef NDEBUG
+#error Assertions must remain enabled
+#endif
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+static uint32 mix(uint32 h, unsigned value)
+{
+    h ^= value; return h * 16777619u;
+}
+int main(int argc, char **argv)
+{
+    FILE *f; size_t count; unsigned frame=0,n,k; car_image_info_struct v;
+    assert(argc==2); f=fopen(argv[1],"rb"); assert(f);
+    car_image_init();
+    while((count=fread(mt9v03x_image,1,sizeof(mt9v03x_image),f))!=0) {
+        uint32 h=2166136261u;
+        assert(count==sizeof(mt9v03x_image));
+        car_image_process_gray(&mt9v03x_image[0][0],&v);
+        for(n=0;n<CAR_IMG_SCAN_ROWS;n++) {
+            h=mix(h,v.left[n]);h=mix(h,v.right[n]);h=mix(h,v.center[n]);
+            h=mix(h,v.width[n]);h=mix(h,v.row_flag[n]);h=mix(h,v.cand_cnt[n]);
+            for(k=0;k<CAR_FORK_CAND_MAX;k++) {
+                h=mix(h,v.cand_left[n][k]);h=mix(h,v.cand_right[n][k]);
+            }
+        }
+        for(n=0;n<3;n++) {h=mix(h,v.ring_abc_x[n]);h=mix(h,v.ring_abc_row[n]);}
+        /* ring_exit deliberately excluded: current C-only policy does not adopt v1 exit evidence. */
+        printf("%u %u %u %d %d %d %d %d %d %u %u %u %u %u %u %u %u %u %u %u %u %u %08lx\n",
+            frame++,v.threshold,v.white_pct,v.err,v.err_norm,v.err_near,v.err_mid,v.err_far,
+            v.bend_norm,v.valid,v.valid_rows,v.lost_rows,v.confidence,v.fork,v.island,
+            v.ring_zone,v.ring_in,v.ring_aim,v.ring_abc,v.ring_road_ready,
+            v.near_center,v.far_center,(unsigned long)h);
+        assert(!v.ring_in); /* Supplied cross recordings are not ring entrances. */
+    }
+    assert(!ferror(f) && frame==4);fclose(f);return 0;
+}

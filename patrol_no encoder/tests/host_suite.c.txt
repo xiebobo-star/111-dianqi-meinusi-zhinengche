@@ -83,8 +83,14 @@ int main(void)
     car_control_motion(&c,0,1,1190); /* stale camera is checked independently */
     /* A long IMU gap also latches a fault; use a fresh controller for camera timeout. */
     start(); good(80); c.ring.imu_ms=1200;
+#if CAR_FRAME_TIMEOUT_STOP
     car_control_tick(&c,5,5,1200); assert(c.state==CAR_FAULT_IMAGE && c.pwm_l==0);
     good(1220); car_control_tick(&c,0,0,1220); assert(c.state==CAR_FAULT_IMAGE);
+#else
+    /* 2026-11-27 起帧超时不再锁停：状态保持 RUNNING。 */
+    car_control_tick(&c,5,5,1200); assert(c.state==CAR_RUNNING);
+    good(1220); car_control_tick(&c,0,0,1220); assert(c.state==CAR_RUNNING);
+#endif
     start(); good(80); v.err_norm=900; car_control_vision(&c,&v,100);
     car_control_tick(&c,0,0,100); assert(c.servo_us>CAR_SERVO_MID_US);
     assert(c.target_l>c.target_r);

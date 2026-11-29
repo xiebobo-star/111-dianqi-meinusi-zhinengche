@@ -1,0 +1,81 @@
+/* 识别交叉验证：把**真的** car_image.c 跑在实拍帧上，逐行 dump 它算出来的东西。
+ *
+ * 用来回答"车在出十字的时候为什么往右拐"这类问题：屏上只能看到一根绿线，
+ * 到底每一行选了哪条边界、路宽多少、岔口选了哪股、err 怎么合成的，只能靠这个把中间量挖出来。
+ *
+ * 编译（宿主机 zig cc，工程外）：
+ *   "C:\Program Files\Python312\python.exe" -m ziglang cc -std=c99 -w -Itests -Iuser ^
+ *        user\car_image.c user\car_pid.c user\car_ring.c user\car_turn.c user\car_control.c ^
+ *        user\car_board.c user\car_skeleton.c -x c tests\vision_xcheck.c.txt -o <工程外>\vision.exe
+ *
+ * 用法：vision.exe frames.bin N th0 th1 ... thN-1 [--reset K]
+ *   frames.bin  N 帧 188×120 原始灰度（二值化之前，按 raw_off 拼平）
+ *   --reset K   每 K 帧调用一次 car_image_init()（模拟"两次抓拍之间车停过/隔了很久"）
+ *   --th K      每帧强制阈值 K（等价于车上按键3 手动阈值；用来验证"阈值贴着路面亮度"的猜测）
+ * 输出：CSV 到 stdout，每个扫描行一行，帧头一行
+ */
+#include "car_image.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+
+int main(int argc, char **argv)
+{
+    static uint8 img[MT9V03X_H][MT9V03X_W];
+    static car_image_info_struct info;
+    FILE *f;
+    int n, i, j, k, reset = 0, force_th = 0;
+
+    if(argc < 4) { return 2; }
+    n = atoi(argv[2]);
+    for(i = 0; i < argc; i ++)
+    {
+        if((0 == strcmp(argv[i], "--reset")) && ((i + 1) < argc)) { reset = atoi(argv[i + 1]); }
+        if((0 == strcmp(argv[i], "--th")) && ((i + 1) < argc)) { force_th = atoi(argv[i + 1]); }
+    }
+    f = fopen(argv[1], "rb");
+    if(!f) { return 3; }
+
+    printf("frame,row,y,left,right,center,width,flag,cand,c0l,c0r,c1l,c1r\n");
+    for(i = 0; i < n; i ++)
+    {
+        if((reset > 0) && ((i % reset) == 0)) { car_image_init(); }
+        if(force_th > 0) { car_image_set_threshold((uint16)force_th); }   /* 等价于车上按键3 手动阈值 */
+        if(fread(img, 1, sizeof(img), f) != sizeof(img)) { return 4; }
+
+        car_image_process_gray(img[0], &info);
+
+        printf("#F,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+               i, (int)info.valid, (int)info.state, (int)info.threshold,
+               (int)info.valid_rows, (int)info.lost_rows,
+               (int)info.near_center, (int)info.far_center,
+               (int)info.err_near, (int)info.err_mid, (int)info.err_far,
+               (int)info.err, (int)info.err_norm,
+               (int)info.white_pct, (int)info.fork, (int)info.fork_rows,
+               (int)info.route_dir, (int)info.bend_norm);
+        printf("#FORK,%d,%d,%d,%d\n", i, (int)info.fork_state, (int)info.fork_track,
+               (int)info.fork_score);
+        for(j = 0; j < CAR_IMG_SCAN_ROWS; j ++)
+        {
+            printf("%d,%d,%d,%d,%d,%d,%d,%d,%d", i, j, j * CAR_IMG_SCAN_STEP + (CAR_IMG_SCAN_STEP - 1),
+                   (int)info.left[j], (int)info.right[j], (int)info.center[j],
+                   (int)info.width[j], (int)info.row_flag[j], (int)info.cand_cnt[j]);
+            for(k = 0; k < 2; k ++)                            /* 前两个候选就够看岔口了 */
+            {
+                if(k < info.cand_cnt[j])
+                {
+                    printf(",%d,%d", (int)info.cand_left[j][k], (int)info.cand_right[j][k]);
+                }
+                else
+                {
+                    printf(",-1,-1");
+                }
+            }
+            printf("\n");
+        }
+    }
+    fclose(f);
+    return 0;
+}

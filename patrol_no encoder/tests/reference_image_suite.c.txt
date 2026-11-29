@@ -1,0 +1,145 @@
+/* Host regression for the imported Otsu / white-background dark-line module. */
+#include "car_image.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if CAR_IMG_MODE != CAR_IMG_MODE_SINGLE || !CAR_IMG_LINE_DARK
+#error This suite verifies the imported default dark single-line mode
+#endif
+
+#define CHECK(condition) do { if(!(condition)) { \
+    fprintf(stderr,"reference image check failed at line %d: %s\n",__LINE__,#condition); \
+    exit(EXIT_FAILURE); \
+} } while(0)
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+static uint8 snapshot[MT9V03X_H][MT9V03X_W];
+static car_image_info_struct v;
+
+static void line_row(uint8 *row,int center,int width,uint8 value)
+{
+    int x;
+    for(x=center-width/2;x<center-width/2+width;x++)
+        if(x>=0 && x<CAR_IMG_W) row[x]=value;
+}
+
+static void line_frame(uint8 image[MT9V03X_H][MT9V03X_W],int center,uint8 dark,uint8 bright)
+{
+    int y;
+    memset(image,bright,MT9V03X_H*MT9V03X_W);
+    for(y=0;y<CAR_IMG_H;y++) line_row(image[y],center,9,dark);
+}
+
+static void automatic_threshold_checks(void)
+{
+    car_image_init();
+    line_frame(mt9v03x_image,94,40,220);
+    car_image_process(&v);
+    CHECK(v.threshold==40 && v.valid && car_image_get_threshold()==40);
+
+    /* The reference takes the maximizing partition itself, then a 1/4 update. */
+    line_frame(mt9v03x_image,94,80,220);
+    car_image_process(&v); CHECK(v.threshold==50);
+    car_image_process(&v); CHECK(v.threshold==57);
+
+    car_image_init();
+    line_frame(mt9v03x_image,94,20,220);
+    car_image_process(&v); CHECK(v.threshold==30);
+    car_image_init();
+    line_frame(mt9v03x_image,94,230,250);
+    car_image_process(&v); CHECK(v.threshold==200);
+
+    car_image_set_threshold(118);
+    line_frame(mt9v03x_image,94,118,220);
+    car_image_process(&v);
+    CHECK(v.threshold==118 && car_image_get_threshold()==118);
+    CHECK(v.valid && v.valid_rows==60 && v.center[CAR_IMG_ROW_NEAR]==94);
+    /* Equality belongs to the dark line; one level above it is background. */
+    line_frame(mt9v03x_image,94,119,220);
+    car_image_process(&v); CHECK(!v.valid && v.valid_rows==0);
+
+    car_image_set_threshold(999);
+    CHECK(car_image_get_threshold()==255);
+    car_image_set_threshold(200);
+    line_frame(mt9v03x_image,94,40,220);
+    car_image_process(&v); CHECK(v.threshold==200 && v.valid);
+    car_image_set_threshold(0);
+    car_image_process(&v); CHECK(v.threshold==160);
+    puts("reference image: Otsu partition, clamps, smoothing, dark equality and manual/auto PASS");
+}
+
+static void validity_and_metadata_checks(void)
+{
+    int count,y,n;
+    car_image_init(); car_image_set_threshold(100);
+    for(count=4;count<=5;count++) {
+        memset(mt9v03x_image,220,sizeof(mt9v03x_image));
+        for(n=0;n<count;n++) line_row(mt9v03x_image[119-2*n],94,9,40);
+        memset(&v,0xa5,sizeof(v));
+        car_image_process(&v);
+        CHECK(v.valid_rows==count && v.lost_rows==60-count);
+        CHECK(v.valid==(count==5));
+        CHECK(v.near_rows==count && v.mid_rows==0 && v.far_rows==0);
+        CHECK(v.confidence==count*100/60 && !v.junction && !v.route_used);
+    }
+
+    line_frame(mt9v03x_image,94,40,220);
+    memset(&v,0xa5,sizeof(v)); car_image_process(&v);
+    CHECK(v.valid && v.valid_rows==60 && v.lost_rows==0);
+    CHECK(v.confidence==100 && v.contrast==180);
+    CHECK(v.near_rows==17 && v.mid_rows==13 && v.far_rows==30);
+    CHECK(v.near_center==94 && v.far_center==94 && v.bend_norm==0);
+    CHECK(v.err==0 && v.err_norm==0 && v.state==CAR_STATE_CENTER);
+    CHECK(!v.junction && !v.route_used);
+    for(n=0;n<60;n++) {
+        CHECK(v.row_flag[n]==CAR_ROW_FLAG_REAL && v.center[n]==94);
+        CHECK(v.left[n]==94 && v.right[n]==94 && v.width[n]==9);
+    }
+
+    /* Neither uniform black nor uniform white is a usable single line. */
+    for(y=0;y<=255;y+=255) {
+        car_image_init();
+        memset(mt9v03x_image,y,sizeof(mt9v03x_image));
+        memset(&v,0xa5,sizeof(v)); car_image_process(&v);
+        CHECK(!v.valid && v.state==CAR_STATE_LOST && v.valid_rows==0 && v.lost_rows==60);
+        CHECK(!v.confidence && !v.contrast && !v.near_rows && !v.mid_rows && !v.far_rows);
+        CHECK(!v.junction && !v.route_used && !v.bend_norm && !v.err_norm);
+    }
+    puts("reference image: five-row gate, initialized control metadata and uniform rejection PASS");
+}
+
+static void direction_weight_and_snapshot_checks(void)
+{
+    int y,n,center;
+    car_image_init(); car_image_set_threshold(100);
+    memset(mt9v03x_image,220,sizeof(mt9v03x_image));
+    for(y=0;y<CAR_IMG_H;y++) {
+        n=y/2;
+        if(n<=4) center=124;
+        else if(n<=27) center=124-20*(n-4)/23;
+        else if(n<=52) center=104-20*(n-27)/25;
+        else center=84;
+        line_row(mt9v03x_image[y],center,9,40);
+    }
+    car_image_process(&v);
+    CHECK(v.valid && v.err_near==-10 && v.err_mid==10 && v.err_far==30);
+    CHECK(v.err==16 && v.err_norm==170 && v.bend_norm==425);
+    CHECK(v.state==CAR_STATE_RIGHT && v.near_center==84 && v.far_center==124);
+
+    line_frame(snapshot,76,40,220);
+    line_frame(mt9v03x_image,112,40,220);
+    car_image_process_gray(snapshot[0],&v);
+    CHECK(v.valid && v.err==-18 && v.err_norm==-191 && v.state==CAR_STATE_LEFT);
+    car_image_process(&v);
+    CHECK(v.valid && v.err==18 && v.err_norm==191 && v.state==CAR_STATE_RIGHT);
+    puts("reference image: 2/3/5 weighting, bend, both directions and independent snapshot PASS");
+}
+
+int main(void)
+{
+    automatic_threshold_checks();
+    validity_and_metadata_checks();
+    direction_weight_and_snapshot_checks();
+    return 0;
+}

@@ -1,0 +1,165 @@
+/* Run each scenario in a fresh process so firmware BSS starts at zero. */
+#include <stdio.h>
+#define assert(condition) do { if(!(condition)) { fprintf(stderr,"main loop failure line %d: %s\n",__LINE__,#condition); exit(1); } } while(0)
+#include <setjmp.h>
+#include <stdlib.h>
+#include "../user/cpu0_main.c"
+#include "../user/cpu1_main.c"
+
+uint8 mt9v03x_image[MT9V03X_H][MT9V03X_W];
+volatile uint8 mt9v03x_finish_flag;
+volatile uint32 car_vsync_count, car_dma_irq_count, car_dma_frame_count, car_pit_count;
+static jmp_buf done;
+static uint32 fake_ms, last_tick, last_capture, duty[3], irq=7;
+static uint32 first_preview_ms, resumed_preview_ms;
+static unsigned waiting_pages, previews, heartbeats, inside_time, pit_ready;
+static unsigned early_start_rejected, started, timeout_checked, scenario;
+static unsigned font_width=8, steering_lines;
+static unsigned entry_status_lines;
+static uint32 fake_flash[2];
+void flash_read_page(uint32 sector,uint32 page,uint32 *buf,uint16 len)
+{ assert(sector==0 && page==CAM_SAVE_PAGE && len==2); memcpy(buf,fake_flash,sizeof(fake_flash)); }
+void flash_write_page(uint32 sector,uint32 page,const uint32 *buf,uint16 len)
+{ assert(sector==0 && page==CAM_SAVE_PAGE && len==2); memcpy(fake_flash,buf,sizeof(fake_flash)); }
+
+void clock_init(void) {}
+void debug_init(void) {}
+void system_start(void) {}
+void disable_Watchdog(void) {}
+void system_delay_ms(uint32 ms) { (void)ms; assert(0 && "unexpected init failure"); }
+void gpio_init(int pin,int mode,int level,int type)
+{ (void)pin; (void)mode; (void)level; (void)type; }
+int gpio_get_level(int pin) { (void)pin; return 1; }
+void gpio_set_level(int pin,int value)
+{ assert(pin==P20_9); (void)value; heartbeats++; }
+void pwm_init(int channel,uint32 hz,uint32 value)
+{ assert(hz>0); duty[channel]=value; }
+void pwm_set_duty(int channel,uint32 value) { duty[channel]=value; }
+uint32 interrupt_global_disable(void) { uint32 old=irq; irq=0; return old; }
+void interrupt_global_enable(uint32 state) { irq=state; }
+void pit_ms_init(int channel,uint32 ms)
+{ assert(channel==CCU60_CH0 && ms==CAR_CONTROL_MS); pit_ready=1; }
+/* UART: the image-send mode only switches baud and writes frames; these two scenarios never
+ * long-press key4, so only the initial 115200 setup may happen. */
+static uint32 uart_baud=DEBUG_UART_BAUDRATE, uart_bytes;
+void uart_init(int index,uint32 baud,int tx,int rx)
+{ assert(index==UART_0 && tx==UART0_TX_P14_0 && rx==UART0_RX_P14_1); uart_baud=baud; }
+void uart_rx_interrupt(int index,uint8 enable) { assert(index==DEBUG_UART_INDEX); (void)enable; }
+void uart_write_buffer(int index,const void *buf,uint32 len)
+{ assert(index==UART_0); (void)buf; uart_bytes+=len; }
+int mt9v03x_init(void) { return 0; }
+void mt9v03x_set_exposure_time(uint16 value) { assert(value==CAM_EXP_DEFAULT); }
+void tft180_set_dir(int dir) { (void)dir; }
+void tft180_init(void) {}
+void tft180_clear(void) {}
+void tft180_set_font(int font) { font_width=font==TFT180_6X8_FONT ? 6 : 8; }
+void tft180_set_color(int pen,int background) { (void)pen; (void)background; }
+void tft180_show_string(uint16 x,uint16 y,const char *s)
+{
+    assert(x<128 && y<160 && strlen(s)<=(128-x)/font_width);
+    if(!strcmp(s,"B2 WAIT FRAME")) waiting_pages++;
+    if(!strncmp(s,"ENT:",4) || !strncmp(s,"R:",2)) {
+        assert(strlen(s)<=21);
+        entry_status_lines++;
+    }
+    if(!strncmp(s,"N:",2)) {
+        int n,steer;
+        assert(sscanf(s,"N:%d S:%d",&n,&steer)==2);
+        assert(n==cam_info.err_norm && steer==(int)(cam_control.steering.error*1000.0f));
+        steering_lines++;
+    }
+}
+void tft180_draw_point(uint16 x,uint16 y,uint16 color)
+{ assert(x<128 && y<160); (void)color; }
+void tft180_show_gray_image(uint16 x,uint16 y,const uint8 *p,
+                           uint16 w,uint16 h,uint16 dw,uint16 dh,uint8 th)
+{
+    unsigned i;
+    assert(x==0 && y==0 && w==188 && h==120 && dw==126 && dh==80 && th==0);
+    assert(p!=mt9v03x_image[0] && cam_info.valid);
+    for(i=0;i<w*h;i++) assert(p[i]==0 || p[i]==255);
+    assert(mt9v03x_image[0][80]==160 && mt9v03x_image[0][0]==0);
+    if(!previews) first_preview_ms=fake_ms;
+    if(fake_ms>=2600 && !resumed_preview_ms) resumed_preview_ms=fake_ms;
+    previews++;
+}
+uint32 system_getval_ms(void)
+{
+    car_control status;
+    if(inside_time || !pit_ready) return fake_ms;
+    inside_time=1;
+    fake_ms++;
+    if(fake_ms-last_tick>=CAR_CONTROL_MS)
+    {
+        last_tick=fake_ms; car_pit_count++; car_board_tick();
+    }
+    if(!early_start_rejected)
+    {
+        assert(!car_board_start()); early_start_rejected=1;
+    }
+    if(scenario && ((fake_ms>=1100 && fake_ms<1500) || fake_ms>=2600) &&
+       fake_ms-last_capture>=25 && !mt9v03x_finish_flag)
+    {
+        unsigned row;
+        memset(mt9v03x_image,0,sizeof(mt9v03x_image));
+        for(row=0;row<120;row++) memset(&mt9v03x_image[row][50],160,88);
+        car_capture_ms=fake_ms; mt9v03x_finish_flag=1; last_capture=fake_ms;
+        car_vsync_count++; car_dma_irq_count++; car_dma_frame_count++;
+    }
+    if(scenario && fake_ms>=1250 && !started)
+    {
+        assert(car_board_start()); started=1;
+    }
+    if(scenario && fake_ms==1400)
+    {
+        car_board_status(&status);
+        assert(status.state==CAR_RUNNING && duty[0] && duty[1]);
+    }
+    if(scenario && fake_ms==1700)
+    {
+        car_board_status(&status);
+#if CAR_FRAME_TIMEOUT_STOP
+        /* 老行为：帧超时锁存停车、PWM 归零。 */
+        assert(status.state==CAR_FAULT_IMAGE && !duty[0] && !duty[1]);
+#else
+        /* 默认行为（2026-11-27 起）：帧超时不停车，状态还是 RUNNING，占空比保持上一拍。 */
+        assert(status.state==CAR_RUNNING && duty[0] && duty[1]);
+#endif
+        timeout_checked=1;
+    }
+    if(fake_ms>=3000) longjmp(done,1);
+    inside_time=0;
+    return fake_ms;
+}
+int main(int argc,char **argv)
+{
+    scenario=(argc>1 && atoi(argv[1])!=0);
+    if(!setjmp(done)) core0_main();
+#if (CAM_SKIP_LATE_MS > 0)
+    /* 跳帧判据（cam_frame_stale）：40 fps 下 25 ms 一帧。
+     *  - 正常节奏（帧龄 25~50 ms）不许丢；
+     *  - 主循环被堵到 100 ms 以上、比平常慢 3 倍以上 → 才丢；
+     *  - 摄像头本身就慢（间隔 80 ms、帧龄 100 ms）→ 不许丢，否则会把帧全丢光。 */
+    assert(!cam_frame_stale(0,25) && !cam_frame_stale(25,25) && !cam_frame_stale(60,25));
+    assert(cam_frame_stale((uint32)CAM_SKIP_LATE_MS+20,25));
+    assert(!cam_frame_stale(100,80));                       /* 摄像头 12.5 fps：帧龄 100 ms 也是它自己的节奏 */
+    assert(cam_frame_stale(100,0));                         /* EMA 还没起来时按 1 ms 算 → 只看绝对门槛：超 80 ms 就丢 */
+#endif
+    assert(pit_ready && car_pit_count>=3000/CAR_CONTROL_MS-1 && early_start_rejected && heartbeats>=3);
+    assert(irq==7 && waiting_pages>=2);
+    assert(!cam_uart_img_mode && uart_baud==DEBUG_UART_BAUDRATE && uart_bytes==0);
+    assert(entry_status_lines>=previews+waiting_pages);
+    if(scenario)
+    {
+        assert(first_preview_ms>=1100 && first_preview_ms<1125);
+        assert(resumed_preview_ms>=2600 && resumed_preview_ms<2625);
+        assert(previews>=14 && steering_lines==previews && started && timeout_checked);
+        assert(cam_seen_frame && cam_display_ready && cam_fps>0);
+    }
+    else
+    {
+        assert(!previews && !cam_seen_frame && !duty[0] && !duty[1] && !cam_fps);
+    }
+    printf("main loop: %s PASS\n",scenario ? (CAR_FRAME_TIMEOUT_STOP ? "delayed first frame / timeout stop / resume" : "delayed first frame / timeout hold (no stop) / resume") : "no frames / heartbeat / start gate");
+    return 0;
+}
